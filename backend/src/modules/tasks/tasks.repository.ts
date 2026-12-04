@@ -1,0 +1,217 @@
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { generateKeyBetween } from 'fractional-indexing';
+
+import { Priority, Stage, STAGE_ORDER, TaskType } from '@hlopushka/shared';
+
+import { IRepository } from '@/core/collections';
+import {
+  ConflictException,
+  ErrorCodes,
+  NotFoundException,
+  ValidationException,
+} from '@/core/exceptions';
+import { TaskCreatorRegistry } from '@/core/patterns/factory';
+
+import { PrismaService } from '@/infrastructure/prisma/prisma.service';
+
+import { ITaskData, Task } from './entities/task.entity';
+
+interface ITaskPlacement {
+  beforeId?: string;
+  afterId?: string;
+}
+
+export interface ICreateTaskData extends ITaskPlacement {
+  projectId: string;
+  authorId: string;
+  title: string;
+  type: TaskType;
+  stage: Stage;
+  priority?: Priority;
+  description?: string;
+  assigneeId?: string;
+  deadline?: Date;
+}
+
+export interface IUpdateTaskData {
+  projectId: string;
+  expectedVersion: number;
+  title?: string;
+  description?: string | null;
+  type?: TaskType;
+  priority?: Priority;
+  assigneeId?: string | null;
+  deadline?: Date | null;
+}
+
+const WITH_ASSIGNEE = { assignee: { select: { id: true, name: true } } } as const;
+const STAGES: readonly string[] = STAGE_ORDER;
+type TaskRow = Prisma.TaskGetPayload<{ include: typeof WITH_ASSIGNEE }>;
+
+// Дробные ключи упорядочены по кодовым единицам, независимо от локали базы.
+const compareRank = (a: { rank: string }, b: { rank: string }): number =>
+  a.rank < b.rank ? -1 : Number(a.rank > b.rank);
+
+/** Хранит карточки и восстанавливает доменные подклассы через реестр создателей. */
+@Injectable()
+export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpdateTaskData> {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly creators: TaskCreatorRegistry<Task, ITaskData>,
+  ) {}
+
+  public async findById(id: string): Promise<Task | null> {
+    const row = await this.prisma.task.findUnique({ where: { id }, include: WITH_ASSIGNEE });
+    return row ? this.toTask(row) : null;
+  }
+
+  /** Загружает задачи проекта в порядке этапов и позиций. */
+  public async findByProjectOrdered(projectId: string): Promise<Task[]> {
+    const rows = await this.prisma.task.findMany({
+      where: { projectId },
+      include: WITH_ASSIGNEE,
+      orderBy: { id: 'asc' },
+    });
+    return rows
+      .sort((a, b) => STAGES.indexOf(a.stage) - STAGES.indexOf(b.stage) || compareRank(a, b))
+      .map((row) => this.toTask(row));
+  }
+
+  public async create(data: ICreateTaskData): Promise<Task> {
+    const { beforeId, afterId, ...task } = data;
+    const row = await this.prisma.$transaction(async (tx) => {
+      await this.lockAssignee(tx, task.projectId, task.assigneeId);
+      const project = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM "Project" WHERE id = ${task.projectId}::uuid FOR NO KEY UPDATE
+      `;
+      if (project.length === 0) {
+        throw new NotFoundException(
+          'Проект не найден',
+          task.projectId,
+          ErrorCodes.PROJECT_NOT_FOUND,
+        );
+      }
+      const rank = await this.calculateRank(tx, task.projectId, task.stage, { beforeId, afterId });
+      return tx.task.create({ data: { ...task, rank }, include: WITH_ASSIGNEE });
+    });
+    return this.toTask(row);
+  }
+
+  public update(id: string, data: IUpdateTaskData): Promise<Task> {
+    return this.updateWithVersion(id, data);
+  }
+
+  /** Изменяет задачу проекта и атомарно увеличивает её версию. */
+  public async updateWithVersion(id: string, data: IUpdateTaskData): Promise<Task> {
+    const { projectId, expectedVersion, ...changes } = data;
+    const where = { id, projectId };
+    const row = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.task.findUnique({ where, select: { version: true } });
+      if (!current) throw this.notFound(id);
+      if (current.version !== expectedVersion)
+        throw this.versionConflict(id, expectedVersion, current.version);
+
+      await this.lockAssignee(tx, projectId, changes.assigneeId);
+      const { count } = await tx.task.updateMany({
+        where: { ...where, version: expectedVersion },
+        data: { ...changes, version: { increment: 1 } },
+      });
+      if (count === 0) {
+        const latest = await tx.task.findUnique({ where, select: { version: true } });
+        if (!latest) throw this.notFound(id);
+        throw this.versionConflict(id, expectedVersion, latest.version);
+      }
+      return tx.task.findUniqueOrThrow({ where, include: WITH_ASSIGNEE });
+    });
+    return this.toTask(row);
+  }
+
+  public delete(id: string): Promise<void> {
+    return this.deleteTask(id);
+  }
+
+  /** Удаляет карточку только из указанного проекта. */
+  public deleteInProject(projectId: string, id: string): Promise<void> {
+    return this.deleteTask(id, projectId);
+  }
+
+  private async deleteTask(id: string, projectId?: string): Promise<void> {
+    const { count } = await this.prisma.task.deleteMany({ where: { id, projectId } });
+    if (count === 0) throw this.notFound(id);
+  }
+
+  private async lockAssignee(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    assigneeId?: string | null,
+  ): Promise<void> {
+    if (!assigneeId) return;
+
+    // Удаление сотрудника блокирует студию, а отключение от проекта удаляет строку участника.
+    await tx.$queryRaw`
+      SELECT studio.id FROM "Studio" AS studio
+      JOIN "Project" AS project ON project."studioId" = studio.id
+      WHERE project.id = ${projectId}::uuid FOR KEY SHARE OF studio
+    `;
+    const members = await tx.$queryRaw<{ userId: string }[]>`
+      SELECT "userId" FROM "ProjectMember"
+      WHERE "projectId" = ${projectId}::uuid AND "userId" = ${assigneeId}::uuid FOR KEY SHARE
+    `;
+    if (members.length === 0) {
+      throw new ValidationException(
+        'Исполнитель не подключён к проекту',
+        { assigneeId },
+        ErrorCodes.ASSIGNEE_NOT_MEMBER,
+      );
+    }
+  }
+
+  private async calculateRank(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+    stage: Stage,
+    { beforeId, afterId }: ITaskPlacement,
+  ): Promise<string> {
+    const ranks = (
+      await tx.task.findMany({ where: { projectId, stage }, select: { id: true, rank: true } })
+    ).sort(compareRank);
+    const beforeIndex = beforeId
+      ? ranks.findIndex(({ id }) => id === beforeId.toLowerCase())
+      : ranks.length;
+    const afterIndex = afterId ? ranks.findIndex(({ id }) => id === afterId.toLowerCase()) : -1;
+    if ((beforeId && beforeIndex < 0) || (afterId && afterIndex < 0) || afterIndex >= beforeIndex) {
+      throw new ValidationException(
+        'Некорректные соседи в колонке задачи',
+        { beforeId, afterId },
+        ErrorCodes.TASK_VALIDATION,
+      );
+    }
+
+    // Если между переданными соседями уже добавили карточки, используем ближайшую границу.
+    const index = afterId ? afterIndex + 1 : beforeIndex;
+    return generateKeyBetween(ranks[index - 1]?.rank ?? null, ranks[index]?.rank ?? null);
+  }
+
+  private notFound(id: string): NotFoundException {
+    return new NotFoundException('Задача не найдена', id, ErrorCodes.TASK_NOT_FOUND);
+  }
+
+  private versionConflict(id: string, expectedVersion: number, version: number): ConflictException {
+    return new ConflictException(
+      'Задача уже была изменена',
+      { id, expectedVersion, version },
+      ErrorCodes.TASK_VERSION_CONFLICT,
+    );
+  }
+
+  private toTask(row: TaskRow): Task {
+    const type = row.type as TaskType;
+    return this.creators.get(type).create({
+      ...row,
+      type,
+      stage: row.stage as Stage,
+      priority: row.priority as Priority,
+    });
+  }
+}

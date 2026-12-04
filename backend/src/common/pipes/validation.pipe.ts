@@ -1,6 +1,6 @@
-import { ValidationError, ValidationPipe } from '@nestjs/common';
+import { Type, ValidationError, ValidationPipe } from '@nestjs/common';
 
-import { ErrorCodes, ValidationException } from '@/core/exceptions';
+import { ErrorCode, ErrorCodes, ValidationException } from '@/core/exceptions';
 
 /** Поле с ошибкой валидации — элемент `value` в ответе с кодом `VALIDATION`. */
 export interface FieldError {
@@ -26,18 +26,22 @@ function flatten(errors: ValidationError[], parent = ''): FieldError[] {
 }
 
 /**
- * Глобальная валидация DTO. Лишние поля отбрасываются, типы приводятся,
- * а ошибки превращаются в `ValidationException` с кодом `VALIDATION` (принцип III).
+ * Общая валидация DTO с запретом лишних полей и преобразованием ошибок в `ValidationException`.
+ * Маршрут может явно задать класс DTO и код ошибки.
  */
-export function createValidationPipe(): ValidationPipe {
+export function createValidationPipe(
+  code: ErrorCode = ErrorCodes.VALIDATION,
+  expectedType?: Type<unknown>,
+): ValidationPipe {
   return new ValidationPipe({
+    expectedType,
     whitelist: true,
     forbidNonWhitelisted: true,
     transform: true,
     exceptionFactory: (errors) => {
       const fields = flatten(errors);
       const first = fields[0]?.messages[0] ?? 'Некорректные данные';
-      return new ValidationException(first, fields, ErrorCodes.VALIDATION);
+      return new ValidationException(first, fields, code);
     },
   });
 }
