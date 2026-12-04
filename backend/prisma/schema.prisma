@@ -10,11 +10,10 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-enum Role {
-  PRODUCER
-  EDITOR
-  COLORIST
-  CLIENT
+/// Роль в студии: руководитель управляет составом, проектами и задачами (FR-011).
+enum StudioRole {
+  HEAD
+  MEMBER
 }
 
 /// Порядок значений совпадает с порядком колонок доски.
@@ -52,10 +51,11 @@ model User {
   passwordHash String
   createdAt    DateTime @default(now())
 
-  sessions      RefreshSession[]
-  memberships   ProjectMember[]
-  assignedTasks Task[]           @relation("TaskAssignee")
-  authoredTasks Task[]           @relation("TaskAuthor")
+  sessions          RefreshSession[]
+  studioMemberships StudioMember[]
+  memberships       ProjectMember[]
+  assignedTasks     Task[]           @relation("TaskAssignee")
+  authoredTasks     Task[]           @relation("TaskAuthor")
 }
 
 model RefreshSession {
@@ -71,22 +71,51 @@ model RefreshSession {
   @@index([userId])
 }
 
+/// Студия — организация, которой принадлежат проекты.
+model Studio {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(100)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  members  StudioMember[]
+  projects Project[]
+}
+
+/// Сотрудник студии. В студии всегда есть хотя бы один HEAD — проверяет StudiosService.
+model StudioMember {
+  studioId String     @db.Uuid
+  userId   String     @db.Uuid
+  role     StudioRole
+  joinedAt DateTime   @default(now())
+
+  studio Studio @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([studioId, userId])
+  @@index([userId])
+}
+
 model Project {
   id          String    @id @default(uuid()) @db.Uuid
+  studioId    String    @db.Uuid
   title       String    @db.VarChar(200)
   description String?
   dueDate     DateTime? @db.Date
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  studio  Studio          @relation(fields: [studioId], references: [id], onDelete: Cascade)
   members ProjectMember[]
   tasks   Task[]
+
+  @@index([studioId])
 }
 
+/// Участник проекта — сотрудник студии, подключённый к проекту. Ролей в проекте нет.
 model ProjectMember {
   projectId String   @db.Uuid
   userId    String   @db.Uuid
-  role      Role
   joinedAt  DateTime @default(now())
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
