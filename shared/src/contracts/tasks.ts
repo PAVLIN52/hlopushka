@@ -10,6 +10,7 @@ export interface CreateTaskDto {
   priority?: Priority;
   description?: string;
   assigneeId?: string;
+  /** Дата и время срока в формате ISO 8601, например `2026-12-10T18:00:00.000Z`. */
   deadline?: string;
   beforeId?: string;
   afterId?: string;
@@ -26,6 +27,7 @@ export interface TaskDto {
   rank: string;
   assignee: Pick<UserDto, 'id' | 'name'> | null;
   authorId: string;
+  /** Дата и время срока в формате ISO 8601, например `2026-12-10T18:00:00.000Z`, или `null`. */
   deadline: string | null;
   isOverdue: boolean;
   version: number;
@@ -41,12 +43,25 @@ export interface UpdateTaskDto {
   priority?: Priority;
   description?: string | null;
   assigneeId?: string | null;
+  /** Дата и время срока в формате ISO 8601, например `2026-12-10T18:00:00.000Z`, или `null`. */
   deadline?: string | null;
+}
+
+/** Колонка доски с задачами одного этапа. */
+export interface BoardColumnDto {
+  stage: Stage;
+  tasks: TaskDto[];
+}
+
+/** Доступность отмены и повтора действий на доске. */
+export interface BoardHistoryDto {
+  canUndo: boolean;
+  canRedo: boolean;
 }
 
 /** Доска проекта в ответах API. */
 export interface BoardDto {
-  columns: { stage: Stage; tasks: TaskDto[] }[];
+  columns: BoardColumnDto[];
   overdue: string[];
-  history: { canUndo: boolean; canRedo: boolean };
+  history: BoardHistoryDto;
 }
