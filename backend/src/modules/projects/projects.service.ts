@@ -1,45 +1,47 @@
 import { Injectable } from '@nestjs/common';
 
-import { ProjectAction, Role } from '@hlopushka/shared';
+import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
 
 import { IProjectAccessResolver, ProjectMembership } from '@/common/guards/project-access.interface';
+import { StudioMembership } from '@/common/guards/studio-access.interface';
 
-import { UsersService } from '@/modules/users/users.service';
+import { StudiosService } from '@/modules/studios/studios.service';
 
-import { AddMemberDto } from './dto/add-member.dto';
 import { CreateProjectDto } from './dto/create-project.dto';
 import { UpdateProjectDto } from './dto/update-project.dto';
-import { ProjectMember } from './entities/project-member.entity';
 import { ProjectPermissions } from './entities/project-permissions';
 import { Project } from './entities/project.entity';
-import { IMembersTransaction, MemberDetails, ProjectsRepository, ProjectSummary } from './projects.repository';
+import { MemberDetails, ProjectsRepository, ProjectSummary } from './projects.repository';
 
 /**
- * Проекты и их участники: создание, список, просмотр, изменение, состав команды. Также отвечает guard'у на вопрос
- * «кто этот пользователь в проекте и что ему можно» (`IProjectAccessResolver`).
+ * Проекты студии и их участники: создание, список, просмотр, изменение, подключение
+ * сотрудников. Также отвечает guard'у на вопрос «есть ли у пользователя доступ к проекту и
+ * что ему можно» (`IProjectAccessResolver`).
  */
 @Injectable()
 export class ProjectsService implements IProjectAccessResolver {
   constructor(
     private readonly projects: ProjectsRepository,
-    private readonly users: UsersService,
+    private readonly studios: StudiosService,
   ) {}
 
-  /** Создаёт проект; создатель становится продюсером (FR-006). */
-  public async create(userId: string, dto: CreateProjectDto): Promise<Project> {
+  /** Создаёт проект в студии; создатель подключается к нему (FR-009). */
+  public async create(studioId: string, userId: string, dto: CreateProjectDto): Promise<Project> {
     return this.projects.create({
+      studioId,
       title: dto.title,
       description: dto.description || null,
       dueDate: Project.parseDate(dto.dueDate) ?? null,
-      producerId: userId,
+      creatorId: userId,
     });
   }
 
-  /** Только проекты, где пользователь участник (FR-007). */
-  public async listForUser(userId: string): Promise<ProjectSummary[]> {
-    return this.projects.findSummariesForUser(userId);
+  /** Проекты студии: руководителю — все, сотруднику — только подключённые (FR-007). */
+  public async listInStudio(membership: StudioMembership): Promise<ProjectSummary[]> {
+    const connectedOnly = membership.role === StudioRole.HEAD ? undefined : membership.userId;
+    return this.projects.findSummariesInStudio(membership.studioId, connectedOnly);
   }
 
   /** @throws NotFoundException `PROJECT_NOT_FOUND` */
@@ -58,69 +60,56 @@ export class ProjectsService implements IProjectAccessResolver {
     });
   }
 
-  /** Участники проекта в порядке добавления. */
+  /** Участники проекта в порядке подключения. */
   public async listMembers(projectId: string): Promise<MemberDetails[]> {
     return this.projects.findMembers(projectId);
   }
 
   /**
-   * Добавляет зарегистрированного пользователя по email с выбранной ролью (FR-008).
-   * Роль уже существующего участника здесь не меняется — для этого есть `changeMemberRole`.
+   * Подключает к проекту сотрудника его студии (FR-009).
    *
-   * @throws NotFoundException `USER_NOT_FOUND` — с таким email никто не зарегистрирован
+   * @throws ValidationException `NOT_STUDIO_MEMBER` — человек не состоит в студии проекта
    * @throws ValidationException `MEMBER_ALREADY_EXISTS`
    */
-  public async addMember(projectId: string, dto: AddMemberDto): Promise<MemberDetails> {
-    const user = await this.users.getByEmail(dto.email);
-    if (await this.projects.findMember(projectId, user.id)) {
-      throw new ValidationException('Пользователь уже участник проекта', { userId: user.id }, ErrorCodes.MEMBER_ALREADY_EXISTS);
+  public async addMember(projectId: string, userId: string): Promise<MemberDetails> {
+    const project = await this.getById(projectId);
+    if (!(await this.studios.findRole(project.studioId, userId))) {
+      throw new ValidationException(
+        'Подключить к проекту можно только сотрудника студии',
+        { userId },
+        ErrorCodes.NOT_STUDIO_MEMBER,
+      );
     }
-    return this.projects.addMember(projectId, user.id, dto.role);
+    if (await this.projects.findMember(projectId, userId)) {
+      throw new ValidationException('Пользователь уже подключён к проекту', { userId }, ErrorCodes.MEMBER_ALREADY_EXISTS);
+    }
+    return this.projects.addMember(projectId, userId);
   }
 
   /**
-   * Меняет роль участника (FR-008, FR-009).
+   * Отключает участника от проекта. Его задачи остаются в проекте без исполнителя.
    *
    * @throws NotFoundException `MEMBER_NOT_FOUND`
-   * @throws ValidationException `LAST_PRODUCER` — последний продюсер теряет роль (FR-010)
-   */
-  public async changeMemberRole(projectId: string, userId: string, role: Role): Promise<MemberDetails> {
-    return this.projects.changeMembers(projectId, async (members) => {
-      const member = await this.requireMember(members, userId);
-      if (role !== Role.PRODUCER) member.ensureCanStopBeingProducer(await members.countProducers());
-      return members.updateRole(userId, role);
-    });
-  }
-
-  /**
-   * Удаляет участника. Его задачи остаются в проекте без исполнителя.
-   *
-   * @throws NotFoundException `MEMBER_NOT_FOUND`
-   * @throws ValidationException `LAST_PRODUCER` — удаляют последнего продюсера (FR-010)
    */
   public async removeMember(projectId: string, userId: string): Promise<void> {
-    await this.projects.changeMembers(projectId, async (members) => {
-      const member = await this.requireMember(members, userId);
-      member.ensureCanStopBeingProducer(await members.countProducers());
-      await members.removeMember(userId);
-    });
+    await this.projects.removeMember(projectId, userId);
   }
 
+  /**
+   * Доступ к проекту (FR-007, FR-011): руководитель студии проекта — всегда, сотрудник —
+   * только если подключён.
+   */
   public async resolveMembership(projectId: string, userId: string): Promise<ProjectMembership> {
-    const member = await this.projects.findMember(projectId, userId);
-    if (member) return { projectId, userId, role: member.role };
+    const project = await this.getById(projectId);
+    const role = await this.studios.findRole(project.studioId, userId);
+    const membership = { projectId, studioId: project.studioId, userId };
 
-    await this.getById(projectId); // проекта нет → 404, иначе пользователь просто не участник
-    throw new AccessDeniedException('Вы не участник этого проекта', projectId, ErrorCodes.PROJECT_ACCESS_DENIED);
+    if (role === StudioRole.HEAD) return { ...membership, role };
+    if (role && (await this.projects.findMember(projectId, userId))) return { ...membership, role };
+    throw new AccessDeniedException('У вас нет доступа к этому проекту', projectId, ErrorCodes.PROJECT_ACCESS_DENIED);
   }
 
-  public can(role: Role, action: ProjectAction): boolean {
+  public can(role: StudioRole, action: ProjectAction): boolean {
     return ProjectPermissions.can(role, action);
-  }
-
-  private async requireMember(members: IMembersTransaction, userId: string): Promise<ProjectMember> {
-    const member = await members.findMember(userId);
-    if (!member) throw new NotFoundException('Участник не найден', userId, ErrorCodes.MEMBER_NOT_FOUND);
-    return member;
   }
 }

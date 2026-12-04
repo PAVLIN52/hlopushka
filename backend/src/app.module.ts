@@ -5,10 +5,11 @@ import { PrismaModule } from '@/infrastructure/prisma/prisma.module';
 
 import { AuthModule } from '@/modules/auth/auth.module';
 import { ProjectsModule } from '@/modules/projects/projects.module';
+import { StudiosModule } from '@/modules/studios/studios.module';
 import { UsersModule } from '@/modules/users/users.module';
 
 /** Корневой модуль. Модули предметной области подключаются по мере реализации историй. */
 @Module({
-  imports: [ConfigModule, PrismaModule, UsersModule, AuthModule, ProjectsModule],
+  imports: [ConfigModule, PrismaModule, UsersModule, AuthModule, StudiosModule, ProjectsModule],
 })
 export class AppModule {}

@@ -1,10 +1,14 @@
-import { ProjectAction, Role } from '@hlopushka/shared';
+import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
-/** Участие текущего пользователя в проекте, которое guard кладёт в запрос. */
+/**
+ * Доступ текущего пользователя к проекту, который guard кладёт в запрос: `role` — его роль
+ * в студии проекта (руководитель видит все проекты студии, сотрудник — только подключённые).
+ */
 export interface ProjectMembership {
   projectId: string;
+  studioId: string;
   userId: string;
-  role: Role;
+  role: StudioRole;
 }
 
 /**
@@ -14,12 +18,13 @@ export interface ProjectMembership {
 export interface IProjectAccessResolver {
   /**
    * @throws NotFoundException `PROJECT_NOT_FOUND`, если проекта нет
-   * @throws AccessDeniedException `PROJECT_ACCESS_DENIED`, если пользователь не участник
+   * @throws AccessDeniedException `PROJECT_ACCESS_DENIED`, если пользователь не подключён к
+   *   проекту и не руководит его студией
    */
   resolveMembership(projectId: string, userId: string): Promise<ProjectMembership>;
 
   /** Разрешено ли роли действие (FR-011). */
-  can(role: Role, action: ProjectAction): boolean;
+  can(role: StudioRole, action: ProjectAction): boolean;
 }
 
 /** Токен внедрения реализации `IProjectAccessResolver`. */

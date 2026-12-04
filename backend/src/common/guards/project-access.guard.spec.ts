@@ -1,7 +1,7 @@
 import { ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 
-import { ProjectAction, Role } from '@hlopushka/shared';
+import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException } from '@/core/exceptions';
 
@@ -9,22 +9,23 @@ import { ProjectAccessGuard, ProjectRequest } from './project-access.guard';
 import { IProjectAccessResolver, ProjectMembership } from './project-access.interface';
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const STUDIO_ID = '33333333-3333-4333-8333-333333333333';
 const USER_ID = '22222222-2222-4222-8222-222222222222';
 
 /** Подставной resolver: роль задаётся тестом, права — простой таблицей. */
 class FakeResolver implements IProjectAccessResolver {
-  constructor(private readonly outcome: Role | Error) {}
+  constructor(private readonly outcome: StudioRole | Error) {}
 
   public calls = 0;
 
   public async resolveMembership(projectId: string, userId: string): Promise<ProjectMembership> {
     this.calls += 1;
     if (this.outcome instanceof Error) throw this.outcome;
-    return { projectId, userId, role: this.outcome };
+    return { projectId, studioId: STUDIO_ID, userId, role: this.outcome };
   }
 
-  public can(role: Role, action: ProjectAction): boolean {
-    return action === ProjectAction.VIEW || role === Role.PRODUCER;
+  public can(role: StudioRole, action: ProjectAction): boolean {
+    return action === ProjectAction.VIEW || role === StudioRole.HEAD;
   }
 }
 
@@ -45,32 +46,32 @@ describe('ProjectAccessGuard', () => {
   const request = (id = PROJECT_ID): Partial<ProjectRequest> =>
     ({ params: { id }, user: { id: USER_ID } }) as Partial<ProjectRequest>;
 
-  it('пропускает участника с правом на действие и кладёт membership в запрос', async () => {
+  it('пропускает пользователя с правом на действие и кладёт membership в запрос', async () => {
     const req = request();
-    await expect(makeGuard(new FakeResolver(Role.EDITOR), ProjectAction.VIEW).canActivate(makeContext(req))).resolves.toBe(true);
-    expect(req.membership).toEqual({ projectId: PROJECT_ID, userId: USER_ID, role: Role.EDITOR });
+    await expect(makeGuard(new FakeResolver(StudioRole.MEMBER), ProjectAction.VIEW).canActivate(makeContext(req))).resolves.toBe(true);
+    expect(req.membership).toEqual({ projectId: PROJECT_ID, studioId: STUDIO_ID, userId: USER_ID, role: StudioRole.MEMBER });
   });
 
   it('читает id проекта и из параметра :projectId', async () => {
     const req = { params: { projectId: PROJECT_ID }, user: { id: USER_ID } } as unknown as ProjectRequest;
-    await expect(makeGuard(new FakeResolver(Role.CLIENT), ProjectAction.VIEW).canActivate(makeContext(req))).resolves.toBe(true);
+    await expect(makeGuard(new FakeResolver(StudioRole.MEMBER), ProjectAction.VIEW).canActivate(makeContext(req))).resolves.toBe(true);
   });
 
-  it('роли без права → ROLE_FORBIDDEN', async () => {
-    const guard = makeGuard(new FakeResolver(Role.CLIENT), ProjectAction.MANAGE_PROJECT);
+  it('сотруднику без прав руководителя → ROLE_FORBIDDEN', async () => {
+    const guard = makeGuard(new FakeResolver(StudioRole.MEMBER), ProjectAction.MANAGE);
     await expect(guard.canActivate(makeContext(request()))).rejects.toMatchObject({
       code: ErrorCodes.ROLE_FORBIDDEN,
-      value: { role: Role.CLIENT, action: ProjectAction.MANAGE_PROJECT },
+      value: { role: StudioRole.MEMBER, action: ProjectAction.MANAGE },
     });
   });
 
-  it('пробрасывает отказ resolver (не участник / нет проекта)', async () => {
+  it('пробрасывает отказ resolver (нет доступа к проекту / нет проекта)', async () => {
     const denied = new AccessDeniedException('нет', PROJECT_ID, ErrorCodes.PROJECT_ACCESS_DENIED);
     await expect(makeGuard(new FakeResolver(denied), ProjectAction.VIEW).canActivate(makeContext(request()))).rejects.toBe(denied);
   });
 
   it('некорректный id → PROJECT_NOT_FOUND без обращения к БД', async () => {
-    const resolver = new FakeResolver(Role.PRODUCER);
+    const resolver = new FakeResolver(StudioRole.HEAD);
     const promise = makeGuard(resolver, ProjectAction.VIEW).canActivate(makeContext(request('not-a-uuid')));
     await expect(promise).rejects.toBeInstanceOf(NotFoundException);
     await expect(promise).rejects.toMatchObject({ code: ErrorCodes.PROJECT_NOT_FOUND });
@@ -78,7 +79,7 @@ describe('ProjectAccessGuard', () => {
   });
 
   it('без требуемого действия в метаданных доступ закрыт', async () => {
-    await expect(makeGuard(new FakeResolver(Role.PRODUCER), undefined).canActivate(makeContext(request()))).rejects.toMatchObject({
+    await expect(makeGuard(new FakeResolver(StudioRole.HEAD), undefined).canActivate(makeContext(request()))).rejects.toMatchObject({
       code: ErrorCodes.PROJECT_ACCESS_DENIED,
     });
   });
