@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 
-import { PrismaClient, Role, Stage } from '@prisma/client';
+import { PrismaClient, Stage, StudioRole } from '@prisma/client';
 
 const run = promisify(execFile);
 
@@ -14,32 +14,39 @@ const seed = async (...args: string[]): Promise<void> => {
   });
 };
 
-describe('Демо-данные (T097)', () => {
+describe('Демо-данные (T097, T104)', () => {
   const prisma = new PrismaClient();
 
   const tasksOf = (title: string) =>
     prisma.task.findMany({ where: { project: { title } }, orderBy: [{ stage: 'asc' }, { rank: 'asc' }] });
 
   beforeEach(async () => {
-    await prisma.$executeRawUnsafe('TRUNCATE "Task", "ProjectMember", "Project", "RefreshSession", "User" CASCADE');
+    await prisma.$executeRawUnsafe('TRUNCATE "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE');
   });
 
   afterAll(async () => {
     await prisma.$disconnect();
   });
 
-  it('создаёт трёх пользователей и проект «Клип» с ролями из quickstart', async () => {
+  it('создаёт студию «Кадр» с руководителем Аней и проект «Клип» без Вики', async () => {
     await seed();
 
-    const members = await prisma.projectMember.findMany({
-      where: { project: { title: 'Клип' } },
+    const staff = await prisma.studioMember.findMany({
+      where: { studio: { name: 'Кадр' } },
       include: { user: { select: { email: true } } },
     });
-    expect(Object.fromEntries(members.map((m) => [m.user.email, m.role]))).toEqual({
-      'anya@hlopushka.test': Role.PRODUCER,
-      'borya@hlopushka.test': Role.EDITOR,
-      'vika@hlopushka.test': Role.CLIENT,
+    expect(Object.fromEntries(staff.map((m) => [m.user.email, m.role]))).toEqual({
+      'anya@hlopushka.test': StudioRole.HEAD,
+      'borya@hlopushka.test': StudioRole.MEMBER,
+      'vika@hlopushka.test': StudioRole.MEMBER,
     });
+
+    const clip = await prisma.project.findFirstOrThrow({
+      where: { title: 'Клип' },
+      include: { studio: true, members: { include: { user: { select: { email: true } } } } },
+    });
+    expect(clip.studio.name).toBe('Кадр');
+    expect(clip.members.map((m) => m.user.email).sort()).toEqual(['anya@hlopushka.test', 'borya@hlopushka.test']);
   });
 
   it('10 задач во всех шести этапах, с просроченными и с задачей без исполнителя', async () => {
@@ -65,17 +72,22 @@ describe('Демо-данные (T097)', () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
-  it('повторный запуск возвращает демо-проект в исходное состояние, не трогая чужие проекты', async () => {
+  it('повторный запуск возвращает демо-студию в исходное состояние, не трогая чужие студии', async () => {
     await seed();
     const outsider = await prisma.user.create({ data: { name: 'Гость', email: 'guest@e2e.test', passwordHash: 'x' } });
-    await prisma.project.create({
-      data: { title: 'Клип', members: { create: { userId: outsider.id, role: Role.PRODUCER } } },
+    await prisma.studio.create({
+      data: {
+        name: 'Кадр',
+        members: { create: { userId: outsider.id, role: StudioRole.HEAD } },
+        projects: { create: { title: 'Клип', members: { create: { userId: outsider.id } } } },
+      },
     });
-    await prisma.task.deleteMany({ where: { project: { title: 'Клип', members: { some: { role: Role.EDITOR } } } } });
+    await prisma.task.deleteMany({ where: { project: { title: 'Клип', studio: { members: { some: { user: { email: 'anya@hlopushka.test' } } } } } } });
 
     await seed();
 
     expect(await prisma.user.count()).toBe(4);
+    expect(await prisma.studio.count({ where: { name: 'Кадр' } })).toBe(2);
     expect(await prisma.project.count({ where: { title: 'Клип' } })).toBe(2);
     expect(await tasksOf('Клип')).toHaveLength(10);
   });
