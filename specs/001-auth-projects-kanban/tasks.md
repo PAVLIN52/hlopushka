@@ -172,7 +172,7 @@ Project Structure).
 
 ### Implementation for User Story 3
 
-- [ ] T056 [P] [US3] Контракты `TaskDto`, `CreateTaskDto`, `UpdateTaskDto`, `BoardDto` в `shared/src/contracts/tasks.ts`
+- [X] T056 [P] [US3] Контракты `TaskDto`, `CreateTaskDto`, `UpdateTaskDto`, `BoardDto` в `shared/src/contracts/tasks.ts`
 - [ ] T057 [US3] Ядро Factory Method: интерфейс `ITaskLike` в `backend/src/core/iterators/task-like.interface.ts`; абстрактный `TaskCreator<T extends ITaskLike>` (шаблонный `create()`, абстрактные `createTask()` и `defaultStage()`) и `TaskCreatorRegistry<T>` (research.md R7, `data-model.md` §2.3) в `backend/src/core/patterns/factory/task.creator.ts`, `task-creator.registry.ts`, `index.ts`
 - [ ] T058 [US3] Доменные классы и конкретные создатели в модуле: абстрактный `Task implements ITaskLike` с `isOverdue(now)` (производное поле из `data-model.md` → `Task.deadline`, `Task.stage`), 6 наследников и 6 `*TaskCreator extends TaskCreator<Task>` с этапами по умолчанию из `data-model.md` §2.4; тест создателей в `backend/src/modules/tasks/entities/task-creators.spec.ts`; файлы `backend/src/modules/tasks/entities/task.entity.ts`, `shooting-task.entity.ts` … `other-task.entity.ts`, `shooting-task.creator.ts` … `other-task.creator.ts`
 - [ ] T059 [US3] `DeadlineIterator implements IIterator<ITaskLike>` поверх `PriorityQueue` в `backend/src/core/iterators/deadline.iterator.ts`; реэкспорт в `backend/src/core/iterators/index.ts`
