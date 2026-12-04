@@ -1,8 +1,8 @@
-import type { Role } from '../enums';
+import type { StudioRole } from '../enums';
 
 import type { UserDto } from './auth';
 
-/** Тело `POST /projects`. Дата сдачи — в формате `YYYY-MM-DD`. */
+/** Тело `POST /studios/:studioId/projects`. Дата сдачи — в формате `YYYY-MM-DD`. */
 export interface CreateProjectDto {
   title: string;
   description?: string;
@@ -27,30 +27,27 @@ export interface ProjectDto {
   updatedAt: string;
 }
 
-/** Проект с ролью текущего пользователя (`GET /projects/:id`). */
+/**
+ * Проект со студией и ролью текущего пользователя в ней (`GET /projects/:id`).
+ * По `myRole` интерфейс показывает или скрывает элементы управления.
+ */
 export interface ProjectDetailsDto extends ProjectDto {
-  myRole: Role;
+  studioId: string;
+  myRole: StudioRole;
 }
 
-/** Элемент списка `GET /projects`. */
+/** Элемент списка `GET /studios/:studioId/projects`. */
 export interface ProjectSummaryDto extends ProjectDetailsDto {
   membersCount: number;
 }
 
-/** Участник проекта. */
-export interface MemberDto {
+/** Участник проекта. Ролей в проекте нет: права задаёт роль в студии. */
+export interface ProjectMemberDto {
   user: Pick<UserDto, 'id' | 'name' | 'email'>;
-  role: Role;
   joinedAt: string;
 }
 
-/** Тело `POST /projects/:id/members`. */
-export interface AddMemberDto {
-  email: string;
-  role: Role;
-}
-
-/** Тело `PATCH /projects/:id/members/:userId`. */
-export interface UpdateMemberRoleDto {
-  role: Role;
+/** Тело `POST /projects/:id/members`: подключить сотрудника студии. */
+export interface AddProjectMemberDto {
+  userId: string;
 }

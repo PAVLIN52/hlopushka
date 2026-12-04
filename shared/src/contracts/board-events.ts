@@ -5,8 +5,8 @@ export type BoardEventType =
   | 'task.moved'
   | 'task.deleted'
   | 'member.added'
-  | 'member.updated'
-  | 'member.removed';
+  | 'member.removed'
+  | 'access.changed';
 
 /** Общая обёртка события доски. */
 export interface BoardEvent<T = unknown> {

@@ -1,11 +1,12 @@
-import { ProjectDto } from '@hlopushka/shared';
+import { ProjectDetailsDto, ProjectDto, StudioRole } from '@hlopushka/shared';
 
-/** Данные для создания проекта; `producerId` — создатель, он становится продюсером. */
+/** Данные для создания проекта; `creatorId` — создатель, он подключается к проекту (FR-009). */
 export interface CreateProjectData {
+  studioId: string;
   title: string;
   description: string | null;
   dueDate: Date | null;
-  producerId: string;
+  creatorId: string;
 }
 
 /** Изменяемые поля проекта (`undefined` — не менять, `null` — очистить). */
@@ -15,10 +16,11 @@ export interface UpdateProjectData {
   dueDate?: Date | null;
 }
 
-/** Проект видеопродакшна (data-model.md → Project). */
+/** Проект видеопродакшна, принадлежит студии (data-model.md → Project). */
 export class Project {
   constructor(
     public readonly id: string,
+    public readonly studioId: string,
     public readonly title: string,
     public readonly description: string | null,
     public readonly dueDate: Date | null,
@@ -47,5 +49,10 @@ export class Project {
       createdAt: this.createdAt.toISOString(),
       updatedAt: this.updatedAt.toISOString(),
     };
+  }
+
+  /** Представление со студией и ролью пользователя в ней (`ProjectDetails`). */
+  public toDetailsDto(myRole: StudioRole): ProjectDetailsDto {
+    return { ...this.toDto(), studioId: this.studioId, myRole };
   }
 }

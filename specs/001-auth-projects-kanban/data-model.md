@@ -430,7 +430,75 @@ classDiagram
 Если пользователь создаёт задачу прямо в колонке, используется этап этой колонки, а не
 значение по умолчанию.
 
-### 2.5 События доски (`BoardEvent`)
+### 2.5 Студии, участники и права — `modules/studios`, `modules/projects/entities`
+
+```mermaid
+classDiagram
+    class Studio {
+      +string id
+      +string name
+      +Date createdAt
+      +toDto(myRole) StudioDto
+    }
+    class StudioMember {
+      +string studioId
+      +string userId
+      +StudioRole role
+      +Date joinedAt
+      +isHead() boolean
+      +ensureCanStopBeingHead(headsCount) void
+      +toDto(user) StudioMemberDto
+    }
+    class Project {
+      +string id
+      +string studioId
+      +string title
+      +toDto() ProjectDto
+      +toDetailsDto(myRole) ProjectDetailsDto
+    }
+    class ProjectMember {
+      +string projectId
+      +string userId
+      +Date joinedAt
+      +toDto(user) ProjectMemberDto
+    }
+    class ProjectPermissions {
+      <<static>>
+      +can(role: StudioRole, action: ProjectAction) boolean
+      +allowedActions(role) ProjectAction[]
+    }
+    class StudiosRepository
+    class ProjectsRepository
+    class IRepository~T~ {
+      <<interface>>
+    }
+    IRepository~T~ <|.. StudiosRepository
+    IRepository~T~ <|.. ProjectsRepository
+    Studio "1" o-- "1..*" StudioMember : сотрудники, ≥1 HEAD
+    Studio "1" o-- "*" Project
+    Project "1" o-- "*" ProjectMember : подключённые сотрудники
+    StudiosRepository --> Studio
+    StudiosRepository --> StudioMember
+    ProjectsRepository --> Project
+    ProjectsRepository --> ProjectMember
+```
+
+`StudioMember.ensureCanStopBeingHead` бросает `ValidationException` с кодом `LAST_HEAD`
+(FR-010). Сервис вызывает её внутри транзакции с блокировкой строки студии, поэтому
+инвариант держится и при одновременных запросах.
+
+Права — два уровня по роли в студии (FR-011):
+
+| Роль | VIEW | MOVE_TASKS | MANAGE_TASKS | MANAGE |
+|---|---|---|---|---|
+| `HEAD` | ✓ | ✓ | ✓ | ✓ |
+| `MEMBER` | ✓ | ✓ | — | — |
+
+Для проекта роль берётся из студии проекта. `ProjectAccessGuard` пускает руководителя
+студии в любой её проект, а сотрудника — только в подключённые. `StudioAccessGuard`
+пускает в студию только её сотрудников.
+
+### 2.6 События доски (`BoardEvent`)
 
 | type | payload |
 |---|---|

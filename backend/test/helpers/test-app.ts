@@ -20,7 +20,7 @@ export async function createTestApp(): Promise<INestApplication> {
 export async function resetDatabase(app: INestApplication): Promise<void> {
   await app
     .get(PrismaService)
-    .$executeRawUnsafe('TRUNCATE "Task", "ProjectMember", "Project", "RefreshSession", "User" CASCADE');
+    .$executeRawUnsafe('TRUNCATE "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE');
 }
 
 /** Зарегистрированный пользователь с «браузером», который хранит его cookie. */
@@ -43,4 +43,24 @@ export async function signUp(app: INestApplication, name: string): Promise<TestU
     .send({ name, email, password: 'secret123' })
     .expect(201);
   return { id: response.body.user.id as string, name, email, agent };
+}
+
+/** Создаёт студию от имени пользователя (он становится руководителем) и возвращает её id. */
+export async function createStudio(head: TestUser, name = 'Кадр'): Promise<string> {
+  return (await head.agent.post('/api/studios').send({ name }).expect(201)).body.id as string;
+}
+
+/** Руководитель добавляет пользователя в студию через API. */
+export async function addToStudio(head: TestUser, studioId: string, user: TestUser, role: 'HEAD' | 'MEMBER' = 'MEMBER'): Promise<void> {
+  await head.agent.post(`/api/studios/${studioId}/members`).send({ email: user.email, role }).expect(201);
+}
+
+/** Руководитель создаёт проект в студии и возвращает его id. */
+export async function createProject(head: TestUser, studioId: string, body: Record<string, unknown> = { title: 'Клип' }): Promise<string> {
+  return (await head.agent.post(`/api/studios/${studioId}/projects`).send(body).expect(201)).body.id as string;
+}
+
+/** Руководитель подключает сотрудника студии к проекту. */
+export async function connect(head: TestUser, projectId: string, user: TestUser): Promise<void> {
+  await head.agent.post(`/api/projects/${projectId}/members`).send({ userId: user.id }).expect(201);
 }

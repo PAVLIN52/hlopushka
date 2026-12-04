@@ -1,30 +1,23 @@
-import { ProjectAction, Role } from '@hlopushka/shared';
+import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
-/** Матрица прав FR-011: какие действия разрешены каждой роли. */
-const MATRIX: Readonly<Record<Role, ReadonlySet<ProjectAction>>> = {
-  [Role.PRODUCER]: new Set([
-    ProjectAction.VIEW,
-    ProjectAction.EDIT_TASKS,
-    ProjectAction.DELETE_TASKS,
-    ProjectAction.MANAGE_PROJECT,
-  ]),
-  [Role.EDITOR]: new Set([ProjectAction.VIEW, ProjectAction.EDIT_TASKS]),
-  [Role.COLORIST]: new Set([ProjectAction.VIEW, ProjectAction.EDIT_TASKS]),
-  [Role.CLIENT]: new Set([ProjectAction.VIEW]),
+/** Матрица прав FR-011: руководитель студии может всё, участник — смотреть и перемещать задачи. */
+const MATRIX: Readonly<Record<StudioRole, ReadonlySet<ProjectAction>>> = {
+  [StudioRole.HEAD]: new Set([ProjectAction.VIEW, ProjectAction.MOVE_TASKS, ProjectAction.MANAGE_TASKS, ProjectAction.MANAGE]),
+  [StudioRole.MEMBER]: new Set([ProjectAction.VIEW, ProjectAction.MOVE_TASKS]),
 };
 
 /**
- * Права ролей в проекте (FR-011). Единственное место, где записана матрица
- * «роль → действие»; её используют guard и сервисы.
+ * Права по роли в студии (FR-011). Единственное место, где записана матрица
+ * «роль → действие»; её используют guard'ы студий и проектов.
  */
 export class ProjectPermissions {
   /** Разрешено ли роли действие. */
-  public static can(role: Role, action: ProjectAction): boolean {
+  public static can(role: StudioRole, action: ProjectAction): boolean {
     return MATRIX[role].has(action);
   }
 
   /** Все действия, разрешённые роли. */
-  public static allowedActions(role: Role): ProjectAction[] {
+  public static allowedActions(role: StudioRole): ProjectAction[] {
     return [...MATRIX[role]];
   }
 }
