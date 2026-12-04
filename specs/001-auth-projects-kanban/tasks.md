@@ -154,14 +154,14 @@ Project Structure).
 - [X] T050 [US2] `ProjectsController`: эндпоинты Projects и Members из contracts/rest-api.md в `backend/src/modules/projects/projects.controller.ts`, `projects.module.ts`
 #### Переработка под студии (уточнение 2026-12-04)
 
-- [ ] T103 [US2] База (ветка `base`): модели `Studio`, `StudioMember` (enum `StudioRole`: HEAD, MEMBER), поле `Project.studioId`, `ProjectMember` без `role`, enum `Role` удалить (`data-model.md` → Studio, StudioMember, Project, ProjectMember). Миграция в `backend/prisma/migrations/`; локальные данные разработки можно сбросить (`prisma migrate reset`), прод-данных нет. Файл `backend/prisma/schema.prisma`
+- [ ] T103 [US2] База (ветка `base`): модели `Studio`, `StudioMember` (enum `StudioRole`: HEAD, MEMBER), поле `Project.studioId`, `ProjectMember` без `role`, enum `Role` удалить (`data-model.md` → `Studio.name`, `StudioMember.role`, `Project.studioId` — обязательное, каскадное удаление со студией). Миграция в `backend/prisma/migrations/`; локальные данные разработки можно сбросить (`prisma migrate reset`), прод-данных нет. Файл `backend/prisma/schema.prisma`
 - [ ] T104 [US2] Seed (ветка `base`): студия «Кадр», Аня — руководитель, Боря и Вика — сотрудники; «Клип» с участниками Аня и Боря (Вика не подключена); тест seed обновить в `backend/prisma/seed.ts`, `backend/test/seed.e2e-spec.ts`
 - [ ] T105 [P] [US2] Контракты: `StudioRole` вместо `Role`; `StudioDto`, `StudioSummaryDto`, `CreateStudioDto`, `UpdateStudioDto`, `StudioMemberDto`, `AddStudioMemberDto`, `UpdateStudioMemberRoleDto`; в `ProjectDetailsDto` — `studioId` и `myRole: StudioRole`; `ProjectMemberDto` без роли, `AddProjectMemberDto { userId }`; `ProjectAction`: `VIEW`, `MOVE_TASKS`, `MANAGE_TASKS`, `MANAGE` в `shared/src/enums.ts`, `shared/src/contracts/studios.ts`, `projects.ts`
 - [ ] T106 [US2] Коды ошибок `STUDIO_NOT_FOUND`, `STUDIO_ACCESS_DENIED`, `NOT_STUDIO_MEMBER`, `LAST_HEAD` вместо `LAST_PRODUCER` (`data-model.md` §2.1) в `backend/src/core/exceptions/error-codes.ts`
-- [ ] T107 [US2] Модуль `studios`: доменные классы `Studio`, `StudioMember` (`ensureCanStopBeingHead`), `StudiosRepository implements IRepository<Studio>` с транзакцией состава и блокировкой строки студии, `StudiosService` (создание, список своих, добавление по email, смена роли, удаление с `LAST_HEAD` и каскадом на участие в проектах и `Task.assigneeId`), `StudiosController` по contracts/rest-api.md → Studios, Studio members; `@StudioAccess(action)` и `StudioAccessGuard` в `backend/src/modules/studios/`, `backend/src/common/guards/studio-access.guard.ts`, `backend/src/common/decorators/studio-access.decorator.ts`
-- [ ] T108 [US2] Переработать `projects`: проекты создаются в студии (`POST /studios/:studioId/projects`, создатель подключается), список по студии (руководителю — все, сотруднику — подключённые), доступ к проекту = руководитель студии или участник, `ProjectPermissions` по двум уровням (руководитель, участник) вместо четырёх ролей, участники проекта без ролей (`POST { userId }` с `NOT_STUDIO_MEMBER`, `DELETE` со сбросом исполнителя), `PATCH` участника и `UpdateMemberRoleDto` удалить в `backend/src/modules/projects/`, `backend/src/common/guards/project-access.guard.ts`
+- [ ] T107 [US2] Модуль `studios`: DTO с валидацией (`data-model.md` → `Studio.name`, `StudioMember.role`), доменные классы `Studio`, `StudioMember` (`ensureCanStopBeingHead`), `StudiosRepository implements IRepository<Studio>` с транзакцией состава и блокировкой строки студии, `StudiosService` (создание, список своих, добавление по email, смена роли, удаление с `LAST_HEAD` и каскадом на участие в проектах и `Task.assigneeId`), `StudiosController` по contracts/rest-api.md → Studios, Studio members; `@StudioAccess(action)` и `StudioAccessGuard` в `backend/src/modules/studios/`, `backend/src/common/guards/studio-access.guard.ts`, `backend/src/common/decorators/studio-access.decorator.ts`
+- [ ] T108 [US2] Переработать `projects`: проекты создаются в студии (`POST /studios/:studioId/projects`, создатель подключается; `data-model.md` → `Project.studioId`), список по студии (руководителю — все, сотруднику — подключённые), доступ к проекту = руководитель студии или участник, `ProjectPermissions` по двум уровням (руководитель, участник) вместо четырёх ролей, участники проекта без ролей (`POST { userId }` с `NOT_STUDIO_MEMBER`, `DELETE` со сбросом исполнителя), `PATCH` участника и `UpdateMemberRoleDto` удалить в `backend/src/modules/projects/`, `backend/src/common/guards/project-access.guard.ts`
 - [ ] T109 [US2] Тесты переработки: unit — `Studio`/`StudioMember`, `ProjectPermissions`, сервисы студий и проектов на фейковых репозиториях; e2e — `backend/test/studios.e2e-spec.ts` (создание, состав, `LAST_HEAD` в том числе при одновременных запросах, удаление из студии снимает с проектов и задач, `STUDIO_ACCESS_DENIED`), переписать `projects.e2e-spec.ts` и `members.e2e-spec.ts` под студии
-- [ ] T110 [US2] Синхронизировать документы отчёта с новой моделью: ER-диаграмма и классы `Studio`, `StudioMember` в `data-model.md` §2, если для них добавлены доменные классы
+- [ ] T110 [US2] Добавить в `data-model.md` §2 UML доменных классов `Studio`, `StudioMember` и `ProjectPermissions` (два уровня доступа) после T107–T108, чтобы схема для отчёта совпадала с кодом
 
 #### Фронтенд
 
@@ -236,7 +236,7 @@ FR-021…023).
 - [ ] T078 [US4] `SocketBoardObserver` и `AuditLogObserver` (подписываются на `BoardEventBus` в `onModuleInit`, отписываются в `onModuleDestroy`) в `backend/src/infrastructure/realtime/socket-board.observer.ts`, `backend/src/infrastructure/logger/audit-log.observer.ts`
 - [ ] T079 [US4] Публиковать события `task.created/updated/moved/deleted` из `TasksService` и `member.added/removed` из `ProjectsService` и `StudiosService`, `access.changed` из `StudiosService` через `BoardEventBus` после успешной транзакции в `backend/src/modules/tasks/tasks.service.ts`, `backend/src/modules/projects/projects.service.ts`
 - [ ] T080 [P] [US4] Socket-клиент (`withCredentials`, автоматическое переподключение) в `frontend/src/lib/socket-client.ts`
-- [ ] T081 [US4] `useBoardSocket`: join/leave, применение событий к кешу `useBoard` по `version` (повторное применение безопасно), `refetchInterval: 60_000` при обрыве соединения и немедленный перезапрос после переподключения, обработка `member.removed` для себя (закрыть доску с сообщением) в `frontend/src/features/board/use-board-socket.ts`
+- [ ] T081 [US4] `useBoardSocket`: join/leave, применение событий к кешу `useBoard` по `version` (повторное применение безопасно), `refetchInterval: 60_000` при обрыве соединения и немедленный перезапрос после переподключения, обработка `member.removed` для себя (закрыть доску с сообщением) и `access.changed` для себя (перезапросить проект и права, показать или скрыть элементы управления) в `frontend/src/features/board/use-board-socket.ts`
 - [ ] T082 [P] [US4] `ConnectionBanner` «Нет связи — данные обновляются раз в минуту» в `frontend/src/components/kanban/connection-banner.tsx`
 - [ ] T083 [US4] `useMoveTask`: оптимистичное перемещение, откат и toast со списком допустимых этапов при `STAGE_TRANSITION_FORBIDDEN`, перечитывание доски при 409 в `frontend/src/features/board/use-move-task.ts`
 - [ ] T084 [US4] dnd-kit: `DndContext` + `SortableContext` для каждой колонки, перенос между колонками, вычисление `beforeId`/`afterId`, возврат карточки на место при отпускании вне колонки, управление с клавиатуры в `frontend/src/components/kanban/kanban-board.tsx`, `kanban-column.tsx`, `task-card.tsx`
@@ -318,6 +318,9 @@ SC-004).
 - **Foundational (Phase 2)**: после Setup. Блокирует все истории.
 - **US1 → US2 → US3 → US4 → US5**: истории идут последовательно, каждая опирается на
   предыдущую: сессия → участники и права → задачи → перемещения → история перемещений.
+- **Переработка под студии (T103–T110)**: T103 → T104; T105 и T106 → T107 → T108 → T109 →
+  T110. Фронтенд US2 (T051–T053) начинается после T105 (контракты) и работает с API после
+  T107–T108. Права на задачи в US3 (T063) и доступ к доске (T077) опираются на T108.
 - **US6**: после US3. Можно делать параллельно с US4 и US5, но T093 затрагивает файлы
   доски, поэтому удобнее после US5.
 - **Polish (Phase 9)**: после всех историй.
@@ -367,9 +370,9 @@ Task: "ConnectionBanner в frontend/src/components/kanban/connection-banner.tsx"
 
 ### Работа с ветками
 
-- Вся разработка ведётся в ветке `develop` (см. `CLAUDE.md`).
-- Коммит — после каждой задачи или логической группы, push — после каждой фазы.
-- В `main` изменения попадают из `develop` через PR, только после тестирования.
+- Схема веток и PR описана в `CLAUDE.md`: работа в ветках `backend`, `base`, `frontend`,
+  оттуда PR в `develop`, из `develop` — PR в `main` после тестирования.
+- PR в `develop` — по одной задаче или небольшой группе задач, со ссылкой на issue.
 
 ---
 
