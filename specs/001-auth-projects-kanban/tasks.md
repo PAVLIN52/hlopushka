@@ -282,7 +282,7 @@ FR-021…023).
 
 - [ ] T095 [P] e2e-тесты бэкенда для auth, projects и members (регистрация, `AUTH_EMAIL_TAKEN`, `LAST_PRODUCER`, `USER_NOT_FOUND`, доступ не участника) в `backend/test/auth.e2e-spec.ts`, `backend/test/projects.e2e-spec.ts`
 - [ ] T096 [P] e2e-тест бэкенда: матрица переходов через API, конфликт версий, undo после чужого изменения в `backend/test/board.e2e-spec.ts`
-- [ ] T097 [P] Seed-данные (Аня, Боря, Вика, проект «Клип», 10 задач в разных этапах) для демонстрации; флаг `--big` дополнительно создаёт проект с 200 задачами для замера SC-003 в `backend/prisma/seed.ts`
+- [X] T097 [P] Seed-данные (Аня, Боря, Вика, проект «Клип», 10 задач в разных этапах) для демонстрации; флаг `--big` дополнительно создаёт проект с 200 задачами для замера SC-003 в `backend/prisma/seed.ts`
 - [ ] T098 [P] Playwright: сценарии 7 (синхронизация в двух контекстах, < 2 с), 8, 10 и 12 из quickstart.md с сохранением скриншотов в `docs/screenshots/001/` в `frontend/e2e/board.spec.ts` и `frontend/playwright.config.ts`
 - [ ] T099 [P] Перенести UML из `data-model.md` §2 и диаграмму последовательности из plan.md в отдельные файлы для отчёта в `docs/uml/core-classes.md` и `docs/sequence/move-task.md`
 - [ ] T100 [P] Замеры: SC-003 — доска с 200 задачами (seed `--big`) открывается меньше чем за 2 с; SC-002 — 20 перемещений подряд, p95 подтверждения сервера меньше 1 с (замер в Playwright по времени ответа `/move`); результаты в `docs/report/001-performance.md`
