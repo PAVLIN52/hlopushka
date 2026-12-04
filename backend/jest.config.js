@@ -22,6 +22,12 @@ module.exports = {
       displayName: 'e2e',
       rootDir: __dirname,
       testMatch: ['<rootDir>/test/**/*.e2e-spec.ts'],
+      // Jest 29 запускает CommonJS; пакет дробной индексации поставляется как ESM.
+      transform: {
+        ...base.transform,
+        '[/\\\\]fractional-indexing[/\\\\].+\\.js$': ['ts-jest', { tsconfig: { allowJs: true } }],
+      },
+      transformIgnorePatterns: ['[/\\\\]node_modules[/\\\\](?!fractional-indexing[/\\\\])'],
       globalSetup: '<rootDir>/test/setup/global-setup.ts',
       setupFiles: ['<rootDir>/test/setup/apply-env.ts'],
     },
