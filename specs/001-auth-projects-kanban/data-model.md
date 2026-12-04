@@ -16,7 +16,7 @@
 
 | Enum | Значения |
 |---|---|
-| `Role` | `PRODUCER`, `EDITOR`, `COLORIST`, `CLIENT` |
+| `StudioRole` | `HEAD` (руководитель), `MEMBER` (сотрудник) |
 | `Stage` | `PREPRODUCTION`, `SHOOTING`, `EDITING`, `COLOR`, `SOUND`, `DELIVERY` (порядок значим) |
 | `TaskType` | `SHOOTING`, `EDITING`, `COLOR`, `SOUND`, `GRAPHICS`, `OTHER` |
 | `Priority` | `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
@@ -45,12 +45,38 @@
 | expiresAt | datetime | +7 дней |
 | revokedAt | datetime? | заполняется при выходе или ротации токена |
 
+### Studio
+
+| Поле | Тип | Правила |
+|---|---|---|
+| id | uuid | PK |
+| name | string(1..100) | обязательно (FR-006) |
+| createdAt, updatedAt | datetime | |
+
+### StudioMember
+
+| Поле | Тип | Правила |
+|---|---|---|
+| studioId | uuid → Studio | составной PK вместе с userId; при удалении студии удаляется вместе с ней |
+| userId | uuid → User | |
+| role | StudioRole | `HEAD` или `MEMBER` |
+| joinedAt | datetime | |
+
+**Инварианты:**
+- в студии MUST быть ≥ 1 сотрудник с ролью `HEAD` (FR-010). Проверяется в
+  `StudiosService` внутри транзакции с блокировкой строки студии;
+- пара (studioId, userId) уникальна. Повторное добавление вызывает
+  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`;
+- удаление сотрудника из студии в той же транзакции удаляет его участие во всех
+  проектах студии и сбрасывает `Task.assigneeId` в null в этих проектах.
+
 ### Project
 
 | Поле | Тип | Правила |
 |---|---|---|
 | id | uuid | PK |
-| title | string(1..200) | обязательно (FR-006) |
+| studioId | uuid → Studio | обязательно; при удалении студии проект удаляется вместе с ней |
+| title | string(1..200) | обязательно (FR-009) |
 | description | text? | |
 | dueDate | date? | дата сдачи |
 | createdAt, updatedAt | datetime | |
@@ -61,14 +87,18 @@
 |---|---|---|
 | projectId | uuid → Project | составной PK вместе с userId |
 | userId | uuid → User | |
-| role | Role | ровно одна роль (FR-009) |
 | joinedAt | datetime | |
 
+Ролей в проекте нет (FR-009): права определяются ролью в студии (FR-011).
+
 **Инварианты:**
-- в проекте MUST быть ≥ 1 участник с ролью `PRODUCER` (FR-010). Проверяется в
-  `ProjectsService` внутри транзакции;
-- пара (projectId, userId) уникальна. Повторное добавление вызывает
-  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`.
+- подключить к проекту можно только сотрудника студии проекта (`NOT_STUDIO_MEMBER`);
+- пара (projectId, userId) уникальна. Повторное подключение вызывает
+  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`;
+- создатель проекта подключается к нему автоматически.
+
+**Доступ к проекту** (FR-007, FR-011): руководитель студии проекта — ко всем её
+проектам; остальные — только к проектам, к которым подключены.
 
 ### Task
 
@@ -82,7 +112,7 @@
 | stage | Stage | обязательно, меняется только через State (FR-017) |
 | rank | string | ключ дробной индексации, задаёт порядок внутри колонки |
 | priority | Priority | по умолчанию `MEDIUM` |
-| assigneeId | uuid? → User | должен быть участником проекта (FR-014). При удалении участника из проекта сбрасывается в null |
+| assigneeId | uuid? → User | должен быть участником проекта (FR-014). Сбрасывается в null, когда его отключают от проекта или удаляют из студии |
 | deadline | datetime? | разрешён позже `Project.dueDate`, но API возвращает предупреждение |
 | authorId | uuid → User | |
 | version | int | начальное значение 0. Растёт при каждом изменении, используется для оптимистической блокировки |
@@ -99,6 +129,9 @@
 ```mermaid
 erDiagram
     User ||--o{ RefreshSession : has
+    User ||--o{ StudioMember : works_in
+    Studio ||--o{ StudioMember : has
+    Studio ||--o{ Project : owns
     User ||--o{ ProjectMember : participates
     Project ||--o{ ProjectMember : has
     Project ||--o{ Task : contains
@@ -185,12 +218,15 @@ classDiagram
 | `AUTH_EMAIL_TAKEN` | Validation | email уже зарегистрирован |
 | `AUTH_WEAK_PASSWORD` | Validation | пароль не прошёл проверку FR-003 |
 | `PROJECT_NOT_FOUND` | NotFound | проекта нет |
-| `PROJECT_ACCESS_DENIED` | AccessDenied | пользователь не участник проекта |
-| `ROLE_FORBIDDEN` | AccessDenied | у роли нет права на действие |
+| `PROJECT_ACCESS_DENIED` | AccessDenied | пользователь не подключён к проекту и не руководитель его студии |
+| `STUDIO_NOT_FOUND` | NotFound | студии нет |
+| `STUDIO_ACCESS_DENIED` | AccessDenied | пользователь не состоит в студии |
+| `ROLE_FORBIDDEN` | AccessDenied | действие доступно только руководителю студии |
 | `USER_NOT_FOUND` | NotFound | нет пользователя с таким email |
-| `MEMBER_ALREADY_EXISTS` | Validation | пользователь уже участник |
-| `MEMBER_NOT_FOUND` | NotFound | пользователь не участник проекта (смена роли, удаление) |
-| `LAST_PRODUCER` | Validation | попытка убрать последнего продюсера |
+| `MEMBER_ALREADY_EXISTS` | Validation | пользователь уже в студии или уже подключён к проекту |
+| `MEMBER_NOT_FOUND` | NotFound | пользователь не в студии или не подключён к проекту (смена роли, удаление) |
+| `NOT_STUDIO_MEMBER` | Validation | к проекту подключают человека не из студии проекта |
+| `LAST_HEAD` | Validation | попытка убрать последнего руководителя студии |
 | `TASK_NOT_FOUND` | NotFound | задачи нет |
 | `VALIDATION` | Validation | общая ошибка формата полей; `value` = список полей |
 | `TASK_VALIDATION` | Validation | ошибки полей задачи |
@@ -402,7 +438,8 @@ classDiagram
 | `task.updated` | Task |
 | `task.moved` | { taskId, stage, rank, version } |
 | `task.deleted` | { taskId } |
-| `member.added` / `member.updated` | ProjectMember |
+| `member.added` | ProjectMember |
+| `access.changed` | { userId } — у пользователя сменилась роль в студии |
 | `member.removed` | { userId } |
 
 Каждое событие содержит `projectId`, `actorId`, `occurredAt`. Подробнее — в

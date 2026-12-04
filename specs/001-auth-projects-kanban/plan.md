@@ -8,7 +8,8 @@
 
 Первый инкремент MVP закладывает каркас монорепо и включает:
 - регистрацию и вход;
-- проекты с участниками и ролями (продюсер, монтажёр, колорист, заказчик);
+- студии (организации) с руководителями и сотрудниками, проекты студии и подключение к ним
+  сотрудников (без ролей в проекте; уточнение 2026-12-04, см. spec.md → Clarifications);
 - канбан-доску из 6 фиксированных этапов с перетаскиванием карточек;
 - правила переходов между этапами (паттерн State);
 - личные undo/redo на сервере (паттерн Command поверх `LinkedList<T>`);
@@ -93,7 +94,7 @@ sequenceDiagram
     UI->>UI: оптимистично переносит карточку
     UI->>API: POST /tasks/:id/move {expectedVersion, toStage, beforeId}
     API->>S: move(user, projectId, dto)
-    S->>S: проверка роли (Cl → AccessDeniedException)
+    S->>S: проверка доступа (не участник и не руководитель → AccessDeniedException)
     S->>C: new MoveTaskCommand(from, to)
     S->>H: push(command)
     H->>C: execute()
@@ -150,8 +151,8 @@ specs/001-auth-projects-kanban/
 ├── .env.example
 ├── package.json                  # workspaces
 ├── shared/src/
-│   ├── enums.ts                  # Role, Stage, TaskType, Priority
-│   └── contracts/                # auth.ts, projects.ts, tasks.ts, board-events.ts
+│   ├── enums.ts                  # StudioRole, Stage, TaskType, Priority
+│   └── contracts/                # auth.ts, studios.ts, projects.ts, tasks.ts, board-events.ts
 ├── backend/
 │   ├── prisma/                   # schema.prisma, migrations/, seed.ts
 │   ├── src/
@@ -171,12 +172,14 @@ specs/001-auth-projects-kanban/
 │   │   │   └── logger/           # nest-logger.adapter.ts, audit-log.observer.ts
 │   │   ├── common/
 │   │   │   ├── filters/          # custom-exception.filter.ts
-│   │   │   ├── guards/           # jwt-auth.guard.ts, project-role.guard.ts
-│   │   │   └── decorators/       # current-user.decorator.ts, roles.decorator.ts
+│   │   │   ├── guards/           # jwt-auth.guard.ts, studio-access.guard.ts, project-access.guard.ts
+│   │   │   ├── decorators/       # current-user, public, studio-access, project-access
+│   │   │   └── pipes/            # validation.pipe.ts, uuid.pipe.ts
 │   │   ├── modules/
 │   │   │   ├── auth/             # module, controller, service, repository(refresh sessions), dto/, entities/
 │   │   │   ├── users/            # module, service, repository, entities/
-│   │   │   ├── projects/         # module, controller, service, repository, dto/, entities/ (включая members)
+│   │   │   ├── studios/          # module, controller, service, repository, dto/, entities/ (студия и её сотрудники)
+│   │   │   ├── projects/         # module, controller, service, repository, dto/, entities/ (включая участников проекта)
 │   │   │   ├── boards/           # module, controller (board, undo, redo), service (история команд)
 │   │   │   └── tasks/            # module, controller, service, repository, dto/, entities/ (Task + 6 наследников + 6 конкретных *.creator.ts)
 │   │   ├── config/
@@ -184,14 +187,16 @@ specs/001-auth-projects-kanban/
 │   │   └── main.ts
 │   └── test/                     # e2e
 ├── frontend/src/
-│   ├── app/                      # (auth)/login, (auth)/register, projects/, projects/[id]/board, projects/[id]/members
+│   ├── app/                      # (auth)/login, (auth)/register, studios/new, studios/[studioId]/projects, studios/[studioId]/members, projects/[id]/board, projects/[id]/members
 │   ├── components/
 │   │   ├── ui/                   # shadcn
 │   │   ├── kanban/               # kanban-board, kanban-column, task-card, task-dialog, connection-banner
-│   │   └── projects/             # project-list, member-list, add-member-dialog
+│   │   ├── studios/              # studio-switcher, create-studio-form, studio-member-list, add-studio-member-dialog
+│   │   └── projects/             # project-list, create-project-dialog, project-member-list, add-project-member-dialog
 │   ├── features/
 │   │   ├── auth/                 # use-session, api
-│   │   ├── projects/             # use-projects, use-members, api
+│   │   ├── studios/              # use-studios, use-studio-members, api
+│   │   ├── projects/             # use-projects, use-project-members, use-permissions, api
 │   │   └── board/                # use-board, use-move-task, use-undo-redo, use-board-socket
 │   └── lib/                      # api-client.ts, socket-client.ts, query-client.ts
 └── docs/
@@ -200,8 +205,11 @@ specs/001-auth-projects-kanban/
 ```
 
 **Structure Decision**: веб-приложение в монорепо по принципу VIII.
-- Модуль `members` не выделен отдельно: участники — часть агрегата «проект», поэтому они
-  живут в `modules/projects`.
+- Студия — отдельный модуль `studios`: у неё своя таблица и свой состав (руководители и
+  сотрудники). Участники проекта — часть агрегата «проект», поэтому живут в
+  `modules/projects`. Проектам нужен сервис студий (кто руководитель), поэтому
+  `projects` зависит от `studios`, но не наоборот: при удалении сотрудника из студии
+  `studios` сам удаляет его участие в проектах в той же транзакции.
 - `boards` — отдельный модуль. Он не хранит свою таблицу: собирает доску из задач и
   управляет историей команд.
 

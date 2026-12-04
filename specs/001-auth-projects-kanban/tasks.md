@@ -130,12 +130,16 @@ Project Structure).
 
 ---
 
-## Phase 4: User Story 2 — Проект и участники с ролями (Priority: P1)
+## Phase 4: User Story 2 — Студия, проекты и участники (Priority: P1)
 
-**Goal**: создание проектов, добавление участников по email, смена ролей, правило «≥ 1
-продюсер».
+**Goal**: студии с руководителями и сотрудниками, проекты студии, подключение сотрудников к
+проектам, правило «≥ 1 руководитель».
 
-**Independent Test**: сценарии 3–5 из quickstart.md.
+**Independent Test**: сценарии 3–5 и 14 из quickstart.md.
+
+**Уточнение 2026-12-04** (spec.md → Clarifications): роли в проекте заменены моделью
+«студия». T044–T050 уже реализованы под старую модель (роли продюсер/монтажёр/колорист/
+заказчик); их переработку описывают T103–T110 ниже. T051–T053 переписаны под студии.
 
 **Зависит от**: US1 (сессия и `@CurrentUser`).
 
@@ -148,22 +152,36 @@ Project Structure).
 - [X] T048 [US2] Декоратор `@ProjectAccess(action)` и `ProjectAccessGuard`: проверка участия (`PROJECT_NOT_FOUND`, `PROJECT_ACCESS_DENIED`) и права роли (`ROLE_FORBIDDEN`) по матрице FR-011 (`ProjectPermissions`); guard зависит от интерфейса `IProjectAccessResolver`, участие кладётся в `request.membership` в `backend/src/common/guards/project-access.guard.ts`, `project-access.interface.ts`, `backend/src/common/decorators/project-access.decorator.ts`
 - [X] T049 [US2] `ProjectsService`: создание проекта (создатель получает роль PRODUCER), список только своих проектов, добавление участника по email (`USER_NOT_FOUND`, `MEMBER_ALREADY_EXISTS`), смена роли и удаление с проверкой `LAST_PRODUCER` в транзакции в `backend/src/modules/projects/projects.service.ts`
 - [X] T050 [US2] `ProjectsController`: эндпоинты Projects и Members из contracts/rest-api.md в `backend/src/modules/projects/projects.controller.ts`, `projects.module.ts`
-- [ ] T051 [P] [US2] Хуки `useProjects`, `useProject`, `useCreateProject`, `useMembers`, `useAddMember`, `useUpdateMemberRole`, `useRemoveMember` в `frontend/src/features/projects/api.ts`, `use-projects.ts`, `use-members.ts`
-- [ ] T052 [P] [US2] Список проектов с пустым состоянием и диалогом «Создать проект» в `frontend/src/app/projects/page.tsx`, `frontend/src/components/projects/project-list.tsx`, `create-project-dialog.tsx`
-- [ ] T053 [US2] Страница участников: таблица, диалог добавления по email с выбором роли, смена роли, удаление; элементы управления видны только продюсеру в `frontend/src/app/projects/[id]/members/page.tsx`, `frontend/src/components/projects/member-list.tsx`, `add-member-dialog.tsx`
+#### Переработка под студии (уточнение 2026-12-04)
 
-**Checkpoint**: продюсер управляет участниками; не участник получает 403 по прямой ссылке.
+- [ ] T103 [US2] База (ветка `base`): модели `Studio`, `StudioMember` (enum `StudioRole`: HEAD, MEMBER), поле `Project.studioId`, `ProjectMember` без `role`, enum `Role` удалить (`data-model.md` → Studio, StudioMember, Project, ProjectMember). Миграция в `backend/prisma/migrations/`; локальные данные разработки можно сбросить (`prisma migrate reset`), прод-данных нет. Файл `backend/prisma/schema.prisma`
+- [ ] T104 [US2] Seed (ветка `base`): студия «Кадр», Аня — руководитель, Боря и Вика — сотрудники; «Клип» с участниками Аня и Боря (Вика не подключена); тест seed обновить в `backend/prisma/seed.ts`, `backend/test/seed.e2e-spec.ts`
+- [ ] T105 [P] [US2] Контракты: `StudioRole` вместо `Role`; `StudioDto`, `StudioSummaryDto`, `CreateStudioDto`, `UpdateStudioDto`, `StudioMemberDto`, `AddStudioMemberDto`, `UpdateStudioMemberRoleDto`; в `ProjectDetailsDto` — `studioId` и `myRole: StudioRole`; `ProjectMemberDto` без роли, `AddProjectMemberDto { userId }`; `ProjectAction`: `VIEW`, `MOVE_TASKS`, `MANAGE_TASKS`, `MANAGE` в `shared/src/enums.ts`, `shared/src/contracts/studios.ts`, `projects.ts`
+- [ ] T106 [US2] Коды ошибок `STUDIO_NOT_FOUND`, `STUDIO_ACCESS_DENIED`, `NOT_STUDIO_MEMBER`, `LAST_HEAD` вместо `LAST_PRODUCER` (`data-model.md` §2.1) в `backend/src/core/exceptions/error-codes.ts`
+- [ ] T107 [US2] Модуль `studios`: доменные классы `Studio`, `StudioMember` (`ensureCanStopBeingHead`), `StudiosRepository implements IRepository<Studio>` с транзакцией состава и блокировкой строки студии, `StudiosService` (создание, список своих, добавление по email, смена роли, удаление с `LAST_HEAD` и каскадом на участие в проектах и `Task.assigneeId`), `StudiosController` по contracts/rest-api.md → Studios, Studio members; `@StudioAccess(action)` и `StudioAccessGuard` в `backend/src/modules/studios/`, `backend/src/common/guards/studio-access.guard.ts`, `backend/src/common/decorators/studio-access.decorator.ts`
+- [ ] T108 [US2] Переработать `projects`: проекты создаются в студии (`POST /studios/:studioId/projects`, создатель подключается), список по студии (руководителю — все, сотруднику — подключённые), доступ к проекту = руководитель студии или участник, `ProjectPermissions` по двум уровням (руководитель, участник) вместо четырёх ролей, участники проекта без ролей (`POST { userId }` с `NOT_STUDIO_MEMBER`, `DELETE` со сбросом исполнителя), `PATCH` участника и `UpdateMemberRoleDto` удалить в `backend/src/modules/projects/`, `backend/src/common/guards/project-access.guard.ts`
+- [ ] T109 [US2] Тесты переработки: unit — `Studio`/`StudioMember`, `ProjectPermissions`, сервисы студий и проектов на фейковых репозиториях; e2e — `backend/test/studios.e2e-spec.ts` (создание, состав, `LAST_HEAD` в том числе при одновременных запросах, удаление из студии снимает с проектов и задач, `STUDIO_ACCESS_DENIED`), переписать `projects.e2e-spec.ts` и `members.e2e-spec.ts` под студии
+- [ ] T110 [US2] Синхронизировать документы отчёта с новой моделью: ER-диаграмма и классы `Studio`, `StudioMember` в `data-model.md` §2, если для них добавлены доменные классы
+
+#### Фронтенд
+
+- [ ] T051 [P] [US2] Хуки `useStudios`, `useCreateStudio`, `useStudioMembers`, `useAddStudioMember`, `useUpdateStudioMemberRole`, `useRemoveStudioMember`, `useProjects(studioId)`, `useProject`, `useCreateProject`, `useProjectMembers`, `useAddProjectMember`, `useRemoveProjectMember` в `frontend/src/features/studios/api.ts`, `use-studios.ts`, `use-studio-members.ts`, `frontend/src/features/projects/api.ts`, `use-projects.ts`, `use-project-members.ts`
+- [ ] T052 [P] [US2] Экран «Создать студию» для пользователя без студии; переключатель студий в шапке; список проектов студии с пустым состоянием и диалогом «Создать проект» (кнопка только у руководителя) в `frontend/src/app/studios/new/page.tsx`, `frontend/src/app/studios/[studioId]/projects/page.tsx`, `frontend/src/components/studios/studio-switcher.tsx`, `create-studio-form.tsx`, `frontend/src/components/projects/project-list.tsx`, `create-project-dialog.tsx`
+- [ ] T053 [US2] Сотрудники студии (таблица, добавление по email, назначение руководителем, удаление) и участники проекта (подключить сотрудника студии, отключить); элементы управления видны только руководителю в `frontend/src/app/studios/[studioId]/members/page.tsx`, `frontend/src/app/projects/[id]/members/page.tsx`, `frontend/src/components/studios/studio-member-list.tsx`, `add-studio-member-dialog.tsx`, `frontend/src/components/projects/project-member-list.tsx`, `add-project-member-dialog.tsx`
+
+**Checkpoint**: руководитель управляет студией и участниками проектов; сотрудник видит только
+свои проекты; посторонний получает 403 по прямой ссылке.
 
 ---
 
 ## Phase 5: User Story 3 — Канбан-доска с задачами (Priority: P1)
 
-**Goal**: доска из 6 колонок, создание, редактирование и удаление задач (удаляет только
-продюсер), отметка просроченных.
+**Goal**: доска из 6 колонок, создание, редактирование и удаление задач (только
+руководитель студии), отметка просроченных.
 
 **Independent Test**: сценарий 6 и проверка удаления из сценария 14 (quickstart.md).
 
-**Зависит от**: US2 (участники и `ProjectRoleGuard`).
+**Зависит от**: US2 (студии, участники и `ProjectAccessGuard`).
 
 ### Тесты ядра для User Story 3 (обязательны по принципу I) ⚠️
 
@@ -179,7 +197,7 @@ Project Structure).
 - [ ] T060 [P] [US3] DTO задач с валидацией (`data-model.md` → `Task.title`, `Task.description`, `Task.type`, `Task.stage`, `Task.priority`, `Task.deadline`, `Task.assigneeId`; в `UpdateTaskDto` обязателен `expectedVersion` → `Task.version`; `stage` в `UpdateTaskDto` запрещён) в `backend/src/modules/tasks/dto/create-task.dto.ts`, `update-task.dto.ts`
 - [ ] T061 [US3] `TasksRepository implements IRepository<Task>`: сопоставление строки БД и подкласса, `findByProjectOrdered` (`stage`, `rank`), `updateWithVersion` (условие `version = expected`, иначе `TASK_VERSION_CONFLICT`; `Task.version` +1), вычисление `Task.rank` между соседями через `fractional-indexing` в `backend/src/modules/tasks/tasks.repository.ts`
 - [ ] T062 [US3] `TasksService`: создание через `TaskCreatorRegistry` с регистрацией 6 создателей в `onModuleInit` (`data-model.md` → `Task.authorId` = текущий пользователь; `ASSIGNEE_NOT_MEMBER` по `Task.assigneeId`; предупреждение `DEADLINE_AFTER_PROJECT_DUE`, если `Task.deadline` позже `Project.dueDate`), редактирование с `expectedVersion`, удаление в `backend/src/modules/tasks/tasks.service.ts`
-- [ ] T063 [US3] `TasksController`: POST/PATCH/DELETE задач по contracts/rest-api.md; удаление только для `@ProjectRoles(PRODUCER)`, изменения — для PRODUCER/EDITOR/COLORIST в `backend/src/modules/tasks/tasks.controller.ts`, `tasks.module.ts`
+- [ ] T063 [US3] `TasksController`: POST/PATCH/DELETE задач по contracts/rest-api.md; все три — только руководителю студии (`@ProjectAccess(ProjectAction.MANAGE_TASKS)`) в `backend/src/modules/tasks/tasks.controller.ts`, `tasks.module.ts`
 - [ ] T064 [US3] `BoardsService.getBoard`: 6 колонок в порядке `STAGE_ORDER`, задачи по `rank`, `overdue` из `DeadlineIterator`, поле `history` (пока `{canUndo:false, canRedo:false}`) и `BoardsController` `GET /projects/:id/board` в `backend/src/modules/boards/boards.service.ts`, `boards.controller.ts`, `boards.module.ts`
 - [ ] T065 [P] [US3] Хуки `useBoard`, `useCreateTask`, `useUpdateTask`, `useDeleteTask` с инвалидацией кеша в `frontend/src/features/board/api.ts`, `use-board.ts`
 - [ ] T066 [P] [US3] Компоненты `KanbanBoard`, `KanbanColumn` (пустое состояние с подсказкой), `TaskCard` (тип, исполнитель, дедлайн, бейдж приоритета, красная рамка при `isOverdue`) в `frontend/src/components/kanban/kanban-board.tsx`, `kanban-column.tsx`, `task-card.tsx`
@@ -214,9 +232,9 @@ FR-021…023).
 - [ ] T074 [US4] Observer: `ISubject<E>`, `IObserver<E>`, `BoardEventBus` в `backend/src/core/patterns/observer/subject.interface.ts`, `observer.interface.ts`, `board-event-bus.ts`, `index.ts`
 - [ ] T075 [P] [US4] DTO перемещения `{ expectedVersion, toStage, beforeId?, afterId? }` (`data-model.md` → `Task.version`, `Task.stage`) в `backend/src/modules/tasks/dto/move-task.dto.ts`
 - [ ] T076 [US4] `TasksService.move`: проверка через `TaskStageContext`, новый `Task.rank` между соседями, `updateWithVersion`. При конфликте обычного перемещения — перечитать задачу и повторить один раз (research.md R4). Эндпоинт `POST /projects/:id/tasks/:taskId/move` в `backend/src/modules/tasks/tasks.service.ts`, `tasks.controller.ts`
-- [ ] T077 [US4] `BoardGateway` (namespace `/board`): аутентификация по cookie при подключении, `board:join`/`board:leave` с проверкой участия, принудительный выход из комнаты при удалении участника, закрытие сокетов в `onApplicationShutdown` в `backend/src/infrastructure/realtime/board.gateway.ts`, `realtime.module.ts`
+- [ ] T077 [US4] `BoardGateway` (namespace `/board`): аутентификация по cookie при подключении, `board:join`/`board:leave` с проверкой доступа (руководитель студии или участник проекта), принудительный выход из комнаты при отключении от проекта, удалении из студии или потере доступа, закрытие сокетов в `onApplicationShutdown` в `backend/src/infrastructure/realtime/board.gateway.ts`, `realtime.module.ts`
 - [ ] T078 [US4] `SocketBoardObserver` и `AuditLogObserver` (подписываются на `BoardEventBus` в `onModuleInit`, отписываются в `onModuleDestroy`) в `backend/src/infrastructure/realtime/socket-board.observer.ts`, `backend/src/infrastructure/logger/audit-log.observer.ts`
-- [ ] T079 [US4] Публиковать события `task.created/updated/moved/deleted` из `TasksService` и `member.added/updated/removed` из `ProjectsService` через `BoardEventBus` после успешной транзакции в `backend/src/modules/tasks/tasks.service.ts`, `backend/src/modules/projects/projects.service.ts`
+- [ ] T079 [US4] Публиковать события `task.created/updated/moved/deleted` из `TasksService` и `member.added/removed` из `ProjectsService` и `StudiosService`, `access.changed` из `StudiosService` через `BoardEventBus` после успешной транзакции в `backend/src/modules/tasks/tasks.service.ts`, `backend/src/modules/projects/projects.service.ts`
 - [ ] T080 [P] [US4] Socket-клиент (`withCredentials`, автоматическое переподключение) в `frontend/src/lib/socket-client.ts`
 - [ ] T081 [US4] `useBoardSocket`: join/leave, применение событий к кешу `useBoard` по `version` (повторное применение безопасно), `refetchInterval: 60_000` при обрыве соединения и немедленный перезапрос после переподключения, обработка `member.removed` для себя (закрыть доску с сообщением) в `frontend/src/features/board/use-board-socket.ts`
 - [ ] T082 [P] [US4] `ConnectionBanner` «Нет связи — данные обновляются раз в минуту» в `frontend/src/components/kanban/connection-banner.tsx`
@@ -255,24 +273,25 @@ FR-021…023).
 
 ---
 
-## Phase 8: User Story 6 — Заказчик в режиме просмотра (Priority: P2)
+## Phase 8: User Story 6 — Участник без прав руководителя (Priority: P2)
 
-**Goal**: заказчик видит доску, но ничего не меняет ни через интерфейс, ни в обход
-него (FR-011, SC-004).
+**Goal**: участник видит доску и перемещает карточки, но не создаёт, не редактирует и не
+удаляет задачи и не управляет составом — ни через интерфейс, ни в обход него (FR-011,
+SC-004).
 
 **Independent Test**: сценарии 12–13 из quickstart.md.
 
-**Зависит от**: US3. Серверная часть прав уже реализована в `ProjectRoleGuard` (T048) и в
-ролях эндпоинтов (T063, T076, T089); здесь — интерфейс и проверка.
+**Зависит от**: US3. Серверная часть прав реализована в `ProjectAccessGuard` (T048, T108) и
+в правах эндпоинтов (T063, T076, T089); здесь — интерфейс и проверка.
 
 ### Implementation for User Story 6
 
-- [ ] T092 [P] [US6] Хук `usePermissions(myRole)` по матрице FR-011 (`canEditTasks`, `canDeleteTasks`, `canManageMembers`) в `frontend/src/features/projects/use-permissions.ts`
-- [ ] T093 [US6] Режим только для чтения: для CLIENT отключить сенсоры dnd-kit, скрыть кнопки создания/редактирования/удаления и undo/redo, карточка открывается в режиме просмотра, вверху бейдж «Режим просмотра» в `frontend/src/components/kanban/kanban-board.tsx`, `task-card.tsx`, `task-dialog.tsx`, `board-toolbar.tsx`
-- [ ] T094 [US6] e2e-тест бэкенда: для заказчика каждый изменяющий эндпоинт (tasks POST/PATCH/DELETE/move, board undo/redo, members) отвечает `403 ROLE_FORBIDDEN`, данные в БД не меняются в `backend/test/client-readonly.e2e-spec.ts`
+- [ ] T092 [P] [US6] Хук `usePermissions(myRole)` по матрице FR-011 (`canManageTasks`, `canMoveTasks`, `canManage`) в `frontend/src/features/projects/use-permissions.ts`
+- [ ] T093 [US6] Режим участника: без прав руководителя скрыть кнопки создания, редактирования и удаления задач и управления участниками, карточка открывается в режиме просмотра; перетаскивание и undo/redo остаются в `frontend/src/components/kanban/kanban-board.tsx`, `task-card.tsx`, `task-dialog.tsx`, `board-toolbar.tsx`
+- [ ] T094 [US6] e2e-тест бэкенда: для участника без прав руководителя tasks POST/PATCH/DELETE, эндпоинты состава студии и участников проекта отвечают `403 ROLE_FORBIDDEN`, данные в БД не меняются, а move, undo и redo проходят в `backend/test/member-permissions.e2e-spec.ts`
 
-**Checkpoint**: заказчик видит доску без элементов управления; все запросы в обход
-интерфейса возвращают 403.
+**Checkpoint**: участник видит доску без кнопок управления задачами и двигает карточки;
+запросы руководителя в обход интерфейса от него возвращают 403.
 
 ---
 
@@ -280,9 +299,9 @@ FR-021…023).
 
 **Purpose**: интеграционные проверки, отчётные материалы, финальная сверка.
 
-- [ ] T095 [P] e2e-тесты бэкенда для auth, projects и members (регистрация, `AUTH_EMAIL_TAKEN`, `LAST_PRODUCER`, `USER_NOT_FOUND`, доступ не участника) в `backend/test/auth.e2e-spec.ts`, `backend/test/projects.e2e-spec.ts`
+- [ ] T095 [P] e2e-тесты бэкенда для auth, studios, projects и members (регистрация, `AUTH_EMAIL_TAKEN`, `LAST_HEAD`, `USER_NOT_FOUND`, `NOT_STUDIO_MEMBER`, доступ постороннего) в `backend/test/auth.e2e-spec.ts`, `backend/test/projects.e2e-spec.ts`
 - [ ] T096 [P] e2e-тест бэкенда: матрица переходов через API, конфликт версий, undo после чужого изменения в `backend/test/board.e2e-spec.ts`
-- [X] T097 [P] Seed-данные (Аня, Боря, Вика, проект «Клип», 10 задач в разных этапах) для демонстрации; флаг `--big` дополнительно создаёт проект с 200 задачами для замера SC-003 в `backend/prisma/seed.ts`
+- [X] T097 [P] Seed-данные (Аня, Боря, Вика, проект «Клип», 10 задач в разных этапах; под студии — T104) для демонстрации; флаг `--big` дополнительно создаёт проект с 200 задачами для замера SC-003 в `backend/prisma/seed.ts`
 - [ ] T098 [P] Playwright: сценарии 7 (синхронизация в двух контекстах, < 2 с), 8, 10 и 12 из quickstart.md с сохранением скриншотов в `docs/screenshots/001/` в `frontend/e2e/board.spec.ts` и `frontend/playwright.config.ts`
 - [ ] T099 [P] Перенести UML из `data-model.md` §2 и диаграмму последовательности из plan.md в отдельные файлы для отчёта в `docs/uml/core-classes.md` и `docs/sequence/move-task.md`
 - [ ] T100 [P] Замеры: SC-003 — доска с 200 задачами (seed `--big`) открывается меньше чем за 2 с; SC-002 — 20 перемещений подряд, p95 подтверждения сервера меньше 1 с (замер в Playwright по времени ответа `/move`); результаты в `docs/report/001-performance.md`
