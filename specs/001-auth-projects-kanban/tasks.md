@@ -199,10 +199,10 @@ Project Structure).
 - [X] T062 [US3] `TasksService`: создание через `TaskCreatorRegistry` с регистрацией 6 создателей в `onModuleInit` (`data-model.md` → `Task.authorId` = текущий пользователь; `ASSIGNEE_NOT_MEMBER` по `Task.assigneeId`; предупреждение `DEADLINE_AFTER_PROJECT_DUE`, если `Task.deadline` позже `Project.dueDate`), редактирование с `expectedVersion`, удаление в `backend/src/modules/tasks/tasks.service.ts`
 - [X] T063 [US3] `TasksController`: POST/PATCH/DELETE задач по contracts/rest-api.md; все три — только руководителю студии (`@ProjectAccess(ProjectAction.MANAGE_TASKS)`) в `backend/src/modules/tasks/tasks.controller.ts`, `tasks.module.ts`
 - [X] T064 [US3] `BoardsService.getBoard`: 6 колонок в порядке `STAGE_ORDER`, задачи по `rank`, `overdue` из `DeadlineIterator`, поле `history` (пока `{canUndo:false, canRedo:false}`) и `BoardsController` `GET /projects/:id/board` в `backend/src/modules/boards/boards.service.ts`, `boards.controller.ts`, `boards.module.ts`
-- [ ] T065 [P] [US3] Хуки `useBoard`, `useCreateTask`, `useUpdateTask`, `useDeleteTask` с инвалидацией кеша в `frontend/src/features/board/api.ts`, `use-board.ts`
-- [ ] T066 [P] [US3] Компоненты `KanbanBoard`, `KanbanColumn` (пустое состояние с подсказкой), `TaskCard` (тип, исполнитель, дедлайн, бейдж приоритета, красная рамка при `isOverdue`) в `frontend/src/components/kanban/kanban-board.tsx`, `kanban-column.tsx`, `task-card.tsx`
-- [ ] T067 [US3] `TaskDialog` для создания и редактирования: исполнитель выбирается только из участников, предупреждение о дедлайне позже сдачи, кнопка «Удалить» только для продюсера в `frontend/src/components/kanban/task-dialog.tsx`
-- [ ] T068 [US3] Страница доски с вкладками «Доска» / «Участники» в `frontend/src/app/projects/[id]/board/page.tsx` и `frontend/src/app/projects/[id]/layout.tsx`
+- [X] T065 [P] [US3] Хуки `useBoard`, `useCreateTask`, `useUpdateTask`, `useDeleteTask` с инвалидацией кеша в `frontend/src/features/board/api.ts`, `use-board.ts`
+- [X] T066 [P] [US3] Компоненты `KanbanBoard`, `KanbanColumn` (пустое состояние с подсказкой), `TaskCard` (тип, исполнитель, дедлайн, бейдж приоритета, красная рамка при `isOverdue`) в `frontend/src/components/kanban/kanban-board.tsx`, `kanban-column.tsx`, `task-card.tsx`
+- [X] T067 [US3] `TaskDialog` для создания и редактирования: исполнитель выбирается только из участников, предупреждение о дедлайне позже сдачи, кнопка «Удалить» только для продюсера в `frontend/src/components/kanban/task-dialog.tsx`
+- [X] T068 [US3] Страница доски с вкладками «Доска» / «Участники» в `frontend/src/app/projects/[id]/board/page.tsx` и `frontend/src/app/projects/[id]/layout.tsx`
 
 **Checkpoint**: задачи создаются, редактируются, удаляются и сохраняются после
 обновления страницы; просроченные помечены.
