@@ -1,7 +1,12 @@
 /** Общие настройки трансформации TypeScript и алиасов для всех проектов Jest. */
 const base = {
   moduleFileExtensions: ['ts', 'js', 'json'],
-  transform: { '^.+\\.ts$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.json' }] },
+  // Jest 29 запускает CommonJS; пакет дробной индексации поставляется как ESM.
+  transform: {
+    '^.+\\.ts$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.json' }],
+    '[/\\\\]fractional-indexing[/\\\\].+\\.js$': ['ts-jest', { tsconfig: { allowJs: true } }],
+  },
+  transformIgnorePatterns: ['[/\\\\]node_modules[/\\\\](?!fractional-indexing[/\\\\])'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
     '^@hlopushka/shared$': '<rootDir>/../shared/src',
@@ -22,12 +27,6 @@ module.exports = {
       displayName: 'e2e',
       rootDir: __dirname,
       testMatch: ['<rootDir>/test/**/*.e2e-spec.ts'],
-      // Jest 29 запускает CommonJS; пакет дробной индексации поставляется как ESM.
-      transform: {
-        ...base.transform,
-        '[/\\\\]fractional-indexing[/\\\\].+\\.js$': ['ts-jest', { tsconfig: { allowJs: true } }],
-      },
-      transformIgnorePatterns: ['[/\\\\]node_modules[/\\\\](?!fractional-indexing[/\\\\])'],
       globalSetup: '<rootDir>/test/setup/global-setup.ts',
       setupFiles: ['<rootDir>/test/setup/apply-env.ts'],
     },
