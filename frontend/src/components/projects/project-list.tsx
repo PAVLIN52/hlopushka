@@ -67,32 +67,37 @@ export function ProjectList({ studioId, projects, isHead }: ProjectListProps) {
   return (
     <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {projects.map((project) => (
-        <Link
+        <Card
           key={project.id}
-          href={`/projects/${project.id}/board`}
-          className="group block rounded-xl focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          className="h-full justify-between transition-shadow hover:shadow-sm hover:ring-foreground/20"
         >
-          <Card className="h-full justify-between transition-shadow group-hover:shadow-sm group-hover:ring-foreground/20">
+          <Link
+            href={`/projects/${project.id}/board`}
+            className="block flex-1 rounded-t-xl focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
             <CardHeader>
               <CardTitle className="line-clamp-1">{project.title}</CardTitle>
               <CardDescription className="line-clamp-2">
                 {project.description ?? 'Без описания'}
               </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+          </Link>
+          <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+            <Link
+              href={`/projects/${project.id}/members`}
+              className="inline-flex items-center gap-1.5 rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              <Users className="size-3.5" />
+              {formatMembersCount(project.membersCount)}
+            </Link>
+            {project.dueDate && (
               <span className="inline-flex items-center gap-1.5">
-                <Users className="size-3.5" />
-                {formatMembersCount(project.membersCount)}
+                <Calendar className="size-3.5" />
+                Сдача {formatDueDate(project.dueDate)}
               </span>
-              {project.dueDate && (
-                <span className="inline-flex items-center gap-1.5">
-                  <Calendar className="size-3.5" />
-                  Сдача {formatDueDate(project.dueDate)}
-                </span>
-              )}
-            </CardContent>
-          </Card>
-        </Link>
+            )}
+          </CardContent>
+        </Card>
       ))}
     </div>
   );

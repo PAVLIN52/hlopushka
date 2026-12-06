@@ -1,5 +1,6 @@
 'use client';
 
+import { FolderKanban, Users } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect } from 'react';
@@ -95,6 +96,24 @@ export default function StudioProjectsPage() {
         </div>
         {isHead && <CreateProjectDialog studioId={studio.id} />}
       </div>
+
+      <nav aria-label="Разделы студии" className="flex items-center gap-1 border-b">
+        <Link
+          href={`/studios/${studio.id}/projects`}
+          aria-current="page"
+          className="inline-flex items-center gap-1.5 border-b-2 border-primary px-3 py-2 text-sm font-medium text-foreground"
+        >
+          <FolderKanban className="size-4" />
+          Проекты
+        </Link>
+        <Link
+          href={`/studios/${studio.id}/members`}
+          className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <Users className="size-4" />
+          Сотрудники
+        </Link>
+      </nav>
 
       {projectsQuery.isPending ? (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
