@@ -73,3 +73,17 @@ export enum ProjectAction {
   /** Управлять студией, проектами и участниками. */
   MANAGE = 'MANAGE',
 }
+
+/** Статус ответа участника на приглашение в смену/событие календаря. */
+export enum RsvpStatus {
+  PENDING = 'PENDING',
+  ACCEPTED = 'ACCEPTED',
+  DECLINED = 'DECLINED',
+}
+
+/** Русские подписи статусов RSVP для интерфейса. */
+export const RSVP_STATUS_LABELS: Readonly<Record<RsvpStatus, string>> = {
+  [RsvpStatus.PENDING]: 'Ожидает ответа',
+  [RsvpStatus.ACCEPTED]: 'Пойду',
+  [RsvpStatus.DECLINED]: 'Не смогу',
+};
