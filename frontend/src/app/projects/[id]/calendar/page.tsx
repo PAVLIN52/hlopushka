@@ -103,6 +103,17 @@ export default function ProjectCalendarPage() {
         <CalendarView
           events={eventsQuery.data ?? []}
           deadlines={deadlines}
+          projectDueDates={
+            project.dueDate
+              ? [
+                  {
+                    projectId: project.id,
+                    projectTitle: project.title,
+                    dueDate: project.dueDate,
+                  },
+                ]
+              : []
+          }
           currentUserId={sessionQuery.data?.id}
           canCreate={canManage}
           onCreateClick={canManage ? handleCreateClick : undefined}
