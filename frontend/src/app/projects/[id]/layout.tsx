@@ -5,12 +5,11 @@ import Link from 'next/link';
 import { useParams, usePathname } from 'next/navigation';
 import type { ReactNode } from 'react';
 
-import { StudioRole } from '@hlopushka/shared';
-
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { buttonVariants } from '@/components/ui/button';
 
+import { usePermissions } from '@/features/projects/use-permissions';
 import { useProject } from '@/features/projects/use-projects';
 import { ApiRequestError } from '@/lib/api-client';
 
@@ -31,6 +30,7 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
   const projectId = typeof params.id === 'string' ? params.id : '';
 
   const projectQuery = useProject(projectId);
+  const { isHead } = usePermissions(projectQuery.data?.myRole);
 
   if (projectQuery.isPending) {
     return (
@@ -75,7 +75,6 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
   }
 
   const project = projectQuery.data;
-  const isHead = project.myRole === StudioRole.HEAD;
   const boardHref = `/projects/${project.id}/board`;
   const membersHref = `/projects/${project.id}/members`;
   const isBoardActive = pathname === boardHref || pathname.startsWith(`${boardHref}/`);

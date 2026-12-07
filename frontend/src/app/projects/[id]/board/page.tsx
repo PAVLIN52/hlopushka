@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useState } from 'react';
 
-import { StudioRole, type Stage, type TaskDto } from '@hlopushka/shared';
+import type { Stage, TaskDto } from '@hlopushka/shared';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { buttonVariants } from '@/components/ui/button';
@@ -17,15 +17,17 @@ import { useBoard } from '@/features/board/use-board';
 import { useBoardSocket } from '@/features/board/use-board-socket';
 import { useMoveTask } from '@/features/board/use-move-task';
 import { useUndoRedo } from '@/features/board/use-undo-redo';
+import { usePermissions } from '@/features/projects/use-permissions';
 import { useProject } from '@/features/projects/use-projects';
 import { ApiRequestError } from '@/lib/api-client';
 
-/** Страница канбан-доски проекта (T068, T080–T084, T090–T091). */
+/** Страница канбан-доски проекта (T068, T080–T084, T090–T093). */
 export default function ProjectBoardPage() {
   const params = useParams<{ id: string }>();
   const projectId = typeof params.id === 'string' ? params.id : '';
 
   const projectQuery = useProject(projectId);
+  const permissions = usePermissions(projectQuery.data?.myRole);
   const boardSocket = useBoardSocket(projectId, { enabled: Boolean(projectQuery.data) });
   const boardQuery = useBoard(projectQuery.data && !boardSocket.accessRevoked ? projectId : undefined, {
     refetchInterval: boardSocket.isOffline ? 60_000 : false,
@@ -42,7 +44,13 @@ export default function ProjectBoardPage() {
   const undoRedo = useUndoRedo(projectId, {
     canUndo,
     canRedo,
-    enabled: Boolean(projectQuery.data && boardQuery.data && !dialogOpen && !boardSocket.accessRevoked),
+    enabled: Boolean(
+      projectQuery.data &&
+        boardQuery.data &&
+        permissions.canMoveTasks &&
+        !dialogOpen &&
+        !boardSocket.accessRevoked,
+    ),
   });
 
   if (!projectQuery.data) return null;
@@ -64,7 +72,7 @@ export default function ProjectBoardPage() {
   }
 
   const project = projectQuery.data;
-  const canManageTasks = project.myRole === StudioRole.HEAD;
+  const { canManageTasks, canMoveTasks } = permissions;
   const overdueCount = boardQuery.data?.overdue.length ?? 0;
 
   const handleOpenCreate = (stage?: Stage) => {
@@ -89,6 +97,7 @@ export default function ProjectBoardPage() {
       <BoardToolbar
         overdueCount={overdueCount}
         canManageTasks={canManageTasks}
+        canMoveTasks={canMoveTasks}
         canUndo={canUndo}
         canRedo={canRedo}
         isHistoryPending={undoRedo.isPending}
@@ -120,17 +129,17 @@ export default function ProjectBoardPage() {
         <KanbanBoard
           board={boardQuery.data}
           canManageTasks={canManageTasks}
-          canMoveTasks
+          canMoveTasks={canMoveTasks}
           onCreateTask={canManageTasks ? handleOpenCreate : undefined}
           onSelectTask={handleSelectTask}
-          onMoveTask={(input) => moveTask.mutate(input)}
+          onMoveTask={canMoveTasks ? (input) => moveTask.mutate(input) : undefined}
         />
       )}
 
       <TaskDialog
         projectId={project.id}
         projectDueDate={project.dueDate}
-        open={dialogOpen && !boardSocket.accessRevoked}
+        open={dialogOpen && !boardSocket.accessRevoked && (dialogMode === 'edit' || canManageTasks)}
         onOpenChange={setDialogOpen}
         mode={dialogMode}
         task={selectedTask}

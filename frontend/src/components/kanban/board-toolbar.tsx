@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 export interface BoardToolbarProps {
   overdueCount: number;
   canManageTasks: boolean;
+  canMoveTasks?: boolean;
   canUndo: boolean;
   canRedo: boolean;
   isHistoryPending?: boolean;
@@ -21,6 +22,7 @@ export interface BoardToolbarProps {
 export function BoardToolbar({
   overdueCount,
   canManageTasks,
+  canMoveTasks = true,
   canUndo,
   canRedo,
   isHistoryPending = false,
@@ -31,32 +33,34 @@ export function BoardToolbar({
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-1.5" role="group" aria-label="История перемещений">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="board-undo-button"
-            disabled={!canUndo || isHistoryPending}
-            onClick={onUndo}
-            title="Отменить перемещение (Ctrl/⌘+Z)"
-          >
-            <Undo2 className="size-4" />
-            Отменить
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="board-redo-button"
-            disabled={!canRedo || isHistoryPending}
-            onClick={onRedo}
-            title="Повторить перемещение (Ctrl/⌘+Shift+Z)"
-          >
-            <Redo2 className="size-4" />
-            Повторить
-          </Button>
-        </div>
+        {canMoveTasks && (
+          <div className="flex items-center gap-1.5" role="group" aria-label="История перемещений">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="board-undo-button"
+              disabled={!canUndo || isHistoryPending}
+              onClick={onUndo}
+              title="Отменить перемещение (Ctrl/⌘+Z)"
+            >
+              <Undo2 className="size-4" />
+              Отменить
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="board-redo-button"
+              disabled={!canRedo || isHistoryPending}
+              onClick={onRedo}
+              title="Повторить перемещение (Ctrl/⌘+Shift+Z)"
+            >
+              <Redo2 className="size-4" />
+              Повторить
+            </Button>
+          </div>
+        )}
 
         {overdueCount > 0 && (
           <Badge variant="destructive" className="h-6 px-2.5 text-xs">
@@ -67,7 +71,7 @@ export function BoardToolbar({
       </div>
 
       {canManageTasks && onCreateTask && (
-        <Button type="button" onClick={onCreateTask}>
+        <Button type="button" data-testid="create-task-button" onClick={onCreateTask}>
           <Plus className="size-4" />
           Создать задачу
         </Button>

@@ -85,7 +85,7 @@ export function KanbanBoard({
   const draftColumnsRef = useRef<Record<Stage, TaskDto[]> | null>(null);
   const originRef = useRef<TaskLocation | null>(null);
 
-  const draggingEnabled = canMoveTasks ?? Boolean(onMoveTask);
+  const draggingEnabled = (canMoveTasks ?? true) && Boolean(onMoveTask);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -100,6 +100,7 @@ export function KanbanBoard({
   };
 
   const handleDragStart = (event: DragStartEvent) => {
+    if (!draggingEnabled) return;
     const taskId = String(event.active.id);
     const initialColumns = buildColumnsRecord(board);
     const location = findTaskLocation(initialColumns, taskId);
@@ -169,7 +170,7 @@ export function KanbanBoard({
     resetDragState();
 
     const { active, over } = event;
-    if (!over || !origin || !onMoveTask) return;
+    if (!draggingEnabled || !over || !origin || !onMoveTask) return;
 
     const columns = currentDraft ?? buildColumnsRecord(board);
     const activeId = String(active.id);

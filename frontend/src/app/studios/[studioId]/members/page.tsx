@@ -5,8 +5,6 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect } from 'react';
 
-import { StudioRole } from '@hlopushka/shared';
-
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { buttonVariants } from '@/components/ui/button';
@@ -14,6 +12,7 @@ import { buttonVariants } from '@/components/ui/button';
 import { AddStudioMemberDialog } from '@/components/studios/add-studio-member-dialog';
 import { StudioMemberList } from '@/components/studios/studio-member-list';
 import { useSession } from '@/features/auth/use-session';
+import { usePermissions } from '@/features/projects/use-permissions';
 import { useStudioMembers } from '@/features/studios/use-studio-members';
 import { useStudio } from '@/features/studios/use-studios';
 import { ApiRequestError } from '@/lib/api-client';
@@ -24,6 +23,7 @@ export default function StudioMembersPage() {
   const studioId = typeof params.studioId === 'string' ? params.studioId : '';
 
   const studioQuery = useStudio(studioId);
+  const { isHead, canManage } = usePermissions(studioQuery.data?.myRole);
   const membersQuery = useStudioMembers(studioQuery.data ? studioId : undefined);
   const sessionQuery = useSession();
 
@@ -74,7 +74,6 @@ export default function StudioMembersPage() {
   }
 
   const studio = studioQuery.data;
-  const isHead = studio.myRole === StudioRole.HEAD;
 
   return (
     <div className="space-y-6">
@@ -92,7 +91,7 @@ export default function StudioMembersPage() {
               : 'Участники студии и их роли'}
           </p>
         </div>
-        {isHead && <AddStudioMemberDialog studioId={studio.id} />}
+        {canManage && <AddStudioMemberDialog studioId={studio.id} />}
       </div>
 
       <nav aria-label="Разделы студии" className="flex items-center gap-1 border-b">
@@ -132,7 +131,7 @@ export default function StudioMembersPage() {
         <StudioMemberList
           studioId={studio.id}
           members={membersQuery.data}
-          isHead={isHead}
+          isHead={canManage}
           currentUserId={sessionQuery.data?.id}
         />
       )}
