@@ -1,6 +1,5 @@
 'use client';
 
-import { AlertTriangle, Plus } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useState } from 'react';
@@ -8,19 +7,20 @@ import { useState } from 'react';
 import { StudioRole, type Stage, type TaskDto } from '@hlopushka/shared';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
-import { Button, buttonVariants } from '@/components/ui/button';
+import { buttonVariants } from '@/components/ui/button';
 
+import { BoardToolbar } from '@/components/kanban/board-toolbar';
 import { ConnectionBanner } from '@/components/kanban/connection-banner';
 import { KanbanBoard } from '@/components/kanban/kanban-board';
 import { TaskDialog } from '@/components/kanban/task-dialog';
 import { useBoard } from '@/features/board/use-board';
 import { useBoardSocket } from '@/features/board/use-board-socket';
 import { useMoveTask } from '@/features/board/use-move-task';
+import { useUndoRedo } from '@/features/board/use-undo-redo';
 import { useProject } from '@/features/projects/use-projects';
 import { ApiRequestError } from '@/lib/api-client';
 
-/** Страница канбан-доски проекта (T068, T080–T084). */
+/** Страница канбан-доски проекта (T068, T080–T084, T090–T091). */
 export default function ProjectBoardPage() {
   const params = useParams<{ id: string }>();
   const projectId = typeof params.id === 'string' ? params.id : '';
@@ -36,6 +36,14 @@ export default function ProjectBoardPage() {
   const [dialogMode, setDialogMode] = useState<'create' | 'edit'>('create');
   const [selectedTask, setSelectedTask] = useState<TaskDto | null>(null);
   const [initialStage, setInitialStage] = useState<Stage | undefined>(undefined);
+
+  const canUndo = boardQuery.data?.history.canUndo ?? false;
+  const canRedo = boardQuery.data?.history.canRedo ?? false;
+  const undoRedo = useUndoRedo(projectId, {
+    canUndo,
+    canRedo,
+    enabled: Boolean(projectQuery.data && boardQuery.data && !dialogOpen && !boardSocket.accessRevoked),
+  });
 
   if (!projectQuery.data) return null;
 
@@ -78,24 +86,16 @@ export default function ProjectBoardPage() {
     <div className="space-y-4">
       <ConnectionBanner visible={boardSocket.isOffline} />
 
-      {(overdueCount > 0 || canManageTasks) && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            {overdueCount > 0 && (
-              <Badge variant="destructive" className="h-6 px-2.5 text-xs">
-                <AlertTriangle className="size-3.5" />
-                Просрочено: {overdueCount}
-              </Badge>
-            )}
-          </div>
-          {canManageTasks && (
-            <Button type="button" onClick={() => handleOpenCreate()}>
-              <Plus className="size-4" />
-              Создать задачу
-            </Button>
-          )}
-        </div>
-      )}
+      <BoardToolbar
+        overdueCount={overdueCount}
+        canManageTasks={canManageTasks}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        isHistoryPending={undoRedo.isPending}
+        onUndo={undoRedo.undo}
+        onRedo={undoRedo.redo}
+        onCreateTask={canManageTasks ? () => handleOpenCreate() : undefined}
+      />
 
       {boardQuery.isPending ? (
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">

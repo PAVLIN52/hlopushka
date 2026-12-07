@@ -119,7 +119,7 @@ function applyOptimisticMove(board: BoardDto, input: MoveTaskInput): BoardDto {
 }
 
 /** Применяет подтверждённый сервером результат перемещения задачи и историю доски. */
-function applyServerMove(board: BoardDto, data: TaskMoveResponse): BoardDto {
+export function applyServerMove(board: BoardDto, data: TaskMoveResponse): BoardDto {
   const existing = board.columns
     .flatMap((column) => column.tasks)
     .find((task) => task.id === data.task.id);
