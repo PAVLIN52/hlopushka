@@ -177,6 +177,7 @@ export default function StudioCalendarPage() {
         <CalendarView
           events={calendarQuery.data?.events ?? []}
           deadlines={calendarQuery.data?.deadlines ?? []}
+          projectDueDates={calendarQuery.data?.projectDueDates ?? []}
           projects={availableProjects}
           selectedProjectId={selectedProjectId}
           onProjectFilterChange={setSelectedProjectId}

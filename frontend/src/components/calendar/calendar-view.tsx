@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Flag,
   MapPin,
   Plus,
   Users,
@@ -18,6 +19,7 @@ import {
   RSVP_STATUS_LABELS,
   RsvpStatus,
   STAGE_LABELS,
+  type CalendarProjectDueDateDto,
   type CalendarTaskDeadlineDto,
   type ProjectEventDto,
 } from '@hlopushka/shared';
@@ -46,6 +48,8 @@ import { CalendarSubscribeDialog } from './calendar-subscribe-dialog';
 export interface CalendarViewProps {
   events: ProjectEventDto[];
   deadlines: CalendarTaskDeadlineDto[];
+  /** Даты сдачи проектов (`Project.dueDate`) для отображения в календаре. */
+  projectDueDates?: CalendarProjectDueDateDto[];
   /** Передаётся в сводном календаре студии для фильтра по проекту и показа названия проекта на карточке. */
   projects?: Array<{ id: string; title: string }>;
   selectedProjectId?: string;
@@ -97,12 +101,14 @@ interface DayGroup {
   date: Date;
   events: ProjectEventDto[];
   deadlines: CalendarTaskDeadlineDto[];
+  projectDueDates: CalendarProjectDueDateDto[];
 }
 
 /** Интерактивный календарь смен и дедлайнов задач в режимах «Месяц», «Неделя» и «Список». */
 export function CalendarView({
   events,
   deadlines,
+  projectDueDates = [],
   projects,
   selectedProjectId,
   onProjectFilterChange,
@@ -154,6 +160,7 @@ export function CalendarView({
         date: parseDateKey(dateKey),
         events: [],
         deadlines: [],
+        projectDueDates: [],
       };
       map.set(dateKey, created);
       return created;
@@ -171,8 +178,13 @@ export function CalendarView({
       ensureGroup(toDateKey(due)).deadlines.push(deadline);
     }
 
+    for (const projectDue of projectDueDates) {
+      if (!projectDue.dueDate) continue;
+      ensureGroup(projectDue.dueDate).projectDueDates.push(projectDue);
+    }
+
     return Array.from(map.values()).sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-  }, [sortedDeadlines, sortedEvents]);
+  }, [projectDueDates, sortedDeadlines, sortedEvents]);
 
   const periodHeading = useMemo(() => {
     if (viewMode === 'month') return formatMonthHeading(anchorDate);
@@ -388,6 +400,23 @@ export function CalendarView({
                     </div>
 
                     <div className="flex flex-col gap-1">
+                      {projectDueDates
+                        .filter((item) => item.dueDate === dayKey)
+                        .map((item) => (
+                          <Link
+                            key={`due-${item.projectId}`}
+                            href={`/projects/${item.projectId}/board`}
+                            data-testid={`calendar-project-due-${item.projectId}`}
+                            title={`Сдача проекта «${item.projectTitle}»`}
+                            className="flex w-full items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-1 text-left text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-emerald-400/30 dark:bg-emerald-400/15 dark:text-emerald-200 dark:hover:bg-emerald-400/25"
+                          >
+                            <Flag className="size-3 shrink-0" aria-hidden="true" />
+                            <span className="truncate">
+                              Сдача: {item.projectTitle}
+                            </span>
+                          </Link>
+                        ))}
+
                       {dayEvents.map((event) => (
                         <button
                           key={event.id}
@@ -449,7 +478,9 @@ export function CalendarView({
             const dayDeadlines = sortedDeadlines.filter((deadline) =>
               deadlineOccursOnDay(deadline.deadline, dayKey),
             );
-            const isEmpty = dayEvents.length === 0 && dayDeadlines.length === 0;
+            const dayProjectDues = projectDueDates.filter((item) => item.dueDate === dayKey);
+            const isEmpty =
+              dayEvents.length === 0 && dayDeadlines.length === 0 && dayProjectDues.length === 0;
 
             return (
               <div
@@ -487,6 +518,23 @@ export function CalendarView({
                 </div>
 
                 <div className="flex flex-1 flex-col gap-2 p-2.5">
+                  {dayProjectDues.map((item) => (
+                    <Link
+                      key={`due-${item.projectId}`}
+                      href={`/projects/${item.projectId}/board`}
+                      data-testid={`calendar-project-due-${item.projectId}`}
+                      className="flex flex-col gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-left transition-colors hover:bg-emerald-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:border-emerald-400/30 dark:bg-emerald-400/15"
+                    >
+                      <span className="flex items-center gap-1 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
+                        <Flag className="size-3 shrink-0" aria-hidden="true" />
+                        Сдача проекта
+                      </span>
+                      <span className="text-sm font-semibold leading-snug text-foreground">
+                        {item.projectTitle}
+                      </span>
+                    </Link>
+                  ))}
+
                   {dayEvents.map((event) => {
                     const myRsvp = getMyRsvpStatus(event, currentUserId);
                     return (
@@ -651,6 +699,28 @@ export function CalendarView({
                 </div>
 
                 <div className="divide-y">
+                  {group.projectDueDates.map((item) => (
+                    <Link
+                      key={`due-${item.projectId}`}
+                      href={`/projects/${item.projectId}/board`}
+                      data-testid={`calendar-project-due-${item.projectId}`}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge
+                            variant="outline"
+                            className="border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/15 dark:text-emerald-200"
+                          >
+                            <Flag className="size-3" />
+                            Сдача проекта
+                          </Badge>
+                        </div>
+                        <p className="text-sm font-semibold text-foreground">{item.projectTitle}</p>
+                      </div>
+                    </Link>
+                  ))}
+
                   {group.events.map((event) => {
                     const myRsvp = getMyRsvpStatus(event, currentUserId);
                     return (

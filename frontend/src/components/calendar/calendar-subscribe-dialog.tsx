@@ -5,6 +5,7 @@ import {
   CalendarPlus,
   Check,
   Copy,
+  Download,
   ExternalLink,
   RefreshCw,
 } from 'lucide-react';
@@ -46,6 +47,10 @@ export function CalendarSubscribeDialog({ triggerClassName }: CalendarSubscribeD
   const rotateSubscription = useRotateCalendarSubscription();
 
   const data = subscriptionQuery.data;
+  const isLocalHttpFeed = Boolean(
+    data?.feedUrl && /^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(data.feedUrl),
+  );
+  const downloadUrl = data?.feedUrl ? `${data.feedUrl}?download=1` : '';
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
@@ -107,8 +112,8 @@ export function CalendarSubscribeDialog({ triggerClassName }: CalendarSubscribeD
         <DialogHeader>
           <DialogTitle>Подключить календарь</DialogTitle>
           <DialogDescription>
-            В ваш личный календарь автоматически попадают съёмки и смены, к которым вы привязаны,
-            а также дедлайны назначенных на вас задач.
+            В ваш личный календарь попадают съёмки и смены, к которым вы привязаны, дедлайны
+            назначенных на вас задач и даты сдачи ваших проектов.
           </DialogDescription>
         </DialogHeader>
 
@@ -142,9 +147,41 @@ export function CalendarSubscribeDialog({ triggerClassName }: CalendarSubscribeD
                   data-testid="calendar-apple-link"
                 >
                   <ExternalLink className="size-4" />
-                  Открыть в Apple Calendar
+                  Apple Calendar
+                </a>
+                <a
+                  href={data.googleCalendarUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={buttonVariants({ variant: 'secondary' })}
+                  data-testid="calendar-google-link"
+                >
+                  <ExternalLink className="size-4" />
+                  Google Calendar
+                </a>
+                <a
+                  href={downloadUrl}
+                  download="hlopushka.ics"
+                  className={buttonVariants({ variant: 'outline' })}
+                  data-testid="calendar-download-ics"
+                >
+                  <Download className="size-4" />
+                  Скачать .ics
                 </a>
               </div>
+
+              {isLocalHttpFeed && (
+                <Alert>
+                  <AlertTriangle className="size-4" />
+                  <AlertDescription className="text-xs leading-relaxed">
+                    Сервер запущен локально по <code className="font-mono">http://localhost</code>.
+                    iCloud и Google Calendar умеют подписываться по ссылке в 1 клик только на
+                    боевой HTTPS-домен. Локально нажмите <strong>«Скачать .ics»</strong> (импорт в
+                    1 клик) или в Apple Calendar выберите <strong>Файл → Новая подписка (⌥⌘S)</strong>,
+                    вставьте ссылку ниже и укажите размещение <strong>«На моём Mac»</strong>.
+                  </AlertDescription>
+                </Alert>
+              )}
 
               <div className="grid gap-1.5">
                 <Label htmlFor="calendar-feed-url">Ссылка на .ics-фид</Label>
@@ -176,12 +213,15 @@ export function CalendarSubscribeDialog({ triggerClassName }: CalendarSubscribeD
                 <p className="font-medium text-foreground">Как подключить:</p>
                 <ol className="list-decimal space-y-1.5 pl-4 text-muted-foreground">
                   <li>
-                    <span className="font-medium text-foreground">Apple Calendar:</span> нажмите
-                    кнопку «Открыть в Apple Calendar» выше и подтвердите подписку.
+                    <span className="font-medium text-foreground">Apple Calendar (Mac / iPhone):</span>{' '}
+                    нажмите «Apple Calendar» и подтвердите подписку. Если браузер не открыл
+                    приложение, откройте Календарь → Файл → Новая подписка на календарь (⌥⌘S) и
+                    вставьте ссылку.
                   </li>
                   <li>
-                    <span className="font-medium text-foreground">Google Calendar:</span> откройте
-                    Настройки → Добавить календарь → По URL и вставьте скопированную ссылку.
+                    <span className="font-medium text-foreground">Google Calendar:</span> нажмите
+                    «Google Calendar» для подписки в 1 клик (или Настройки → Добавить календарь → По
+                    URL).
                   </li>
                 </ol>
               </div>
