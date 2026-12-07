@@ -16,7 +16,7 @@
 
 | Enum | Значения |
 |---|---|
-| `Role` | `PRODUCER`, `EDITOR`, `COLORIST`, `CLIENT` |
+| `StudioRole` | `HEAD` (руководитель), `MEMBER` (сотрудник) |
 | `Stage` | `PREPRODUCTION`, `SHOOTING`, `EDITING`, `COLOR`, `SOUND`, `DELIVERY` (порядок значим) |
 | `TaskType` | `SHOOTING`, `EDITING`, `COLOR`, `SOUND`, `GRAPHICS`, `OTHER` |
 | `Priority` | `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
@@ -45,12 +45,38 @@
 | expiresAt | datetime | +7 дней |
 | revokedAt | datetime? | заполняется при выходе или ротации токена |
 
+### Studio
+
+| Поле | Тип | Правила |
+|---|---|---|
+| id | uuid | PK |
+| name | string(1..100) | обязательно (FR-006) |
+| createdAt, updatedAt | datetime | |
+
+### StudioMember
+
+| Поле | Тип | Правила |
+|---|---|---|
+| studioId | uuid → Studio | составной PK вместе с userId; при удалении студии удаляется вместе с ней |
+| userId | uuid → User | |
+| role | StudioRole | `HEAD` или `MEMBER` |
+| joinedAt | datetime | |
+
+**Инварианты:**
+- в студии MUST быть ≥ 1 сотрудник с ролью `HEAD` (FR-010). Проверяется в
+  `StudiosService` внутри транзакции с блокировкой строки студии;
+- пара (studioId, userId) уникальна. Повторное добавление вызывает
+  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`;
+- удаление сотрудника из студии в той же транзакции удаляет его участие во всех
+  проектах студии и сбрасывает `Task.assigneeId` в null в этих проектах.
+
 ### Project
 
 | Поле | Тип | Правила |
 |---|---|---|
 | id | uuid | PK |
-| title | string(1..200) | обязательно (FR-006) |
+| studioId | uuid → Studio | обязательно; при удалении студии проект удаляется вместе с ней |
+| title | string(1..200) | обязательно (FR-009) |
 | description | text? | |
 | dueDate | date? | дата сдачи |
 | createdAt, updatedAt | datetime | |
@@ -61,14 +87,18 @@
 |---|---|---|
 | projectId | uuid → Project | составной PK вместе с userId |
 | userId | uuid → User | |
-| role | Role | ровно одна роль (FR-009) |
 | joinedAt | datetime | |
 
+Ролей в проекте нет (FR-009): права определяются ролью в студии (FR-011).
+
 **Инварианты:**
-- в проекте MUST быть ≥ 1 участник с ролью `PRODUCER` (FR-010). Проверяется в
-  `ProjectsService` внутри транзакции;
-- пара (projectId, userId) уникальна. Повторное добавление вызывает
-  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`.
+- подключить к проекту можно только сотрудника студии проекта (`NOT_STUDIO_MEMBER`);
+- пара (projectId, userId) уникальна. Повторное подключение вызывает
+  `ValidationException` с кодом `MEMBER_ALREADY_EXISTS`;
+- создатель проекта подключается к нему автоматически.
+
+**Доступ к проекту** (FR-007, FR-011): руководитель студии проекта — ко всем её
+проектам; остальные — только к проектам, к которым подключены.
 
 ### Task
 
@@ -82,7 +112,7 @@
 | stage | Stage | обязательно, меняется только через State (FR-017) |
 | rank | string | ключ дробной индексации, задаёт порядок внутри колонки |
 | priority | Priority | по умолчанию `MEDIUM` |
-| assigneeId | uuid? → User | должен быть участником проекта (FR-014). При удалении участника из проекта сбрасывается в null |
+| assigneeId | uuid? → User | должен быть участником проекта (FR-014). Сбрасывается в null, когда его отключают от проекта или удаляют из студии |
 | deadline | datetime? | разрешён позже `Project.dueDate`, но API возвращает предупреждение |
 | authorId | uuid → User | |
 | version | int | начальное значение 0. Растёт при каждом изменении, используется для оптимистической блокировки |
@@ -99,6 +129,9 @@
 ```mermaid
 erDiagram
     User ||--o{ RefreshSession : has
+    User ||--o{ StudioMember : works_in
+    Studio ||--o{ StudioMember : has
+    Studio ||--o{ Project : owns
     User ||--o{ ProjectMember : participates
     Project ||--o{ ProjectMember : has
     Project ||--o{ Task : contains
@@ -154,22 +187,25 @@ classDiagram
     class ValidationException
     class AccessDeniedException
     class ConflictException
+    class UnauthorizedException
     Error <|-- CustomException
     CustomException <|-- NotFoundException
     CustomException <|-- ValidationException
     CustomException <|-- AccessDeniedException
     CustomException <|-- ConflictException
+    CustomException <|-- UnauthorizedException
 ```
 
 Глобальный фильтр `common/filters/custom-exception.filter.ts` переводит исключения в HTTP:
 
 | Исключение | HTTP-статус |
 |---|---|
+| Unauthorized | 401 |
 | NotFound | 404 |
 | Validation | 400 |
 | AccessDenied | 403 |
 | Conflict | 409 |
-| прочие | 500 |
+| прочие (в том числе исключения NestJS и Prisma) | 500, а исходная ошибка пишется в `AppLogger` |
 
 Тело ответа: `{ code, message, value }`. Подробнее — в [contracts/rest-api.md](contracts/rest-api.md).
 
@@ -177,15 +213,20 @@ classDiagram
 
 | Код | Исключение | Когда |
 |---|---|---|
+| `AUTH_REQUIRED` | Unauthorized | нет действующей сессии (нет cookie, токен истёк или отозван) |
 | `AUTH_INVALID_CREDENTIALS` | AccessDenied | неверный email или пароль |
 | `AUTH_EMAIL_TAKEN` | Validation | email уже зарегистрирован |
 | `AUTH_WEAK_PASSWORD` | Validation | пароль не прошёл проверку FR-003 |
 | `PROJECT_NOT_FOUND` | NotFound | проекта нет |
-| `PROJECT_ACCESS_DENIED` | AccessDenied | пользователь не участник проекта |
-| `ROLE_FORBIDDEN` | AccessDenied | у роли нет права на действие |
+| `PROJECT_ACCESS_DENIED` | AccessDenied | пользователь не подключён к проекту и не руководитель его студии |
+| `STUDIO_NOT_FOUND` | NotFound | студии нет |
+| `STUDIO_ACCESS_DENIED` | AccessDenied | пользователь не состоит в студии |
+| `ROLE_FORBIDDEN` | AccessDenied | действие доступно только руководителю студии |
 | `USER_NOT_FOUND` | NotFound | нет пользователя с таким email |
-| `MEMBER_ALREADY_EXISTS` | Validation | пользователь уже участник |
-| `LAST_PRODUCER` | Validation | попытка убрать последнего продюсера |
+| `MEMBER_ALREADY_EXISTS` | Validation | пользователь уже в студии или уже подключён к проекту |
+| `MEMBER_NOT_FOUND` | NotFound | пользователь не в студии или не подключён к проекту (смена роли, удаление) |
+| `NOT_STUDIO_MEMBER` | Validation | к проекту подключают человека не из студии проекта |
+| `LAST_HEAD` | Validation | попытка убрать последнего руководителя студии |
 | `TASK_NOT_FOUND` | NotFound | задачи нет |
 | `VALIDATION` | Validation | общая ошибка формата полей; `value` = список полей |
 | `TASK_VALIDATION` | Validation | ошибки полей задачи |
@@ -300,12 +341,27 @@ classDiagram
     ICommand <|.. MoveTaskCommand
     CommandHistory o-- ICommand
 
-    %% Factory Method
-    class TaskCreator {
-      <<abstract>>
-      +createTask(data) Task
-      #defaultStage() Stage
+    %% Factory Method (core: абстракция; modules/tasks/entities: конкретные создатели)
+    class ITaskLike {
+      <<interface>>
+      +id
+      +type: TaskType
+      +stage: Stage
+      +deadline: Date | null
     }
+    class TaskCreator~T extends ITaskLike~ {
+      <<abstract>>
+      +create(data) T
+      #createTask(data)* T
+      #defaultStage()* Stage
+    }
+    class TaskCreatorRegistry~T~ {
+      -creators: Map~TaskType, TaskCreator~T~~
+      +register(type, creator)
+      +get(type) TaskCreator~T~
+    }
+    TaskCreatorRegistry o-- TaskCreator
+    TaskCreator ..> ITaskLike : creates
     class ShootingTaskCreator
     class EditingTaskCreator
     class ColorTaskCreator
@@ -344,14 +400,24 @@ classDiagram
     }
 ```
 
+**Где что лежит (принципы I и VIII):**
+- в `core/patterns/factory` — только абстрактный `TaskCreator<T>` и `TaskCreatorRegistry<T>`.
+  Шаблонный метод `create()` подставляет этап по умолчанию и вызывает фабричный метод
+  `createTask()`, а реестр при неизвестном типе бросает `ValidationException`;
+- в `modules/tasks/entities` — 6 конкретных создателей (`shooting-task.creator.ts` и
+  т.д.) и классы задач, которые они создают. Ядро о них не знает: зависимость
+  направлена только из модуля в ядро.
+
 `SocketBoardObserver` и `AuditLogObserver` реализуют `IObserver<BoardEvent>`. Они лежат
 в `infrastructure/`, потому что зависят от Socket.IO и логгера.
 
 ### 2.4 Доменные классы задач — `modules/tasks/entities`
 
-Абстрактный `Task` (поля из хранимой модели + `isOverdue()`) и наследники
-`ShootingTask`, `EditingTask`, `ColorTask`, `SoundTask`, `GraphicsTask`, `OtherTask`.
-Их создают только фабрики из 2.3. Значения этапа по умолчанию:
+Абстрактный `Task implements ITaskLike` (поля из хранимой модели + `isOverdue()`) и
+наследники `ShootingTask`, `EditingTask`, `ColorTask`, `SoundTask`, `GraphicsTask`,
+`OtherTask`. Их создают только конкретные создатели `ShootingTaskCreator` …
+`OtherTaskCreator extends TaskCreator<Task>`, которые лежат здесь же, а регистрируются в
+`TaskCreatorRegistry` из ядра. Значения этапа по умолчанию:
 
 | Создатель | Этап по умолчанию |
 |---|---|
@@ -364,7 +430,75 @@ classDiagram
 Если пользователь создаёт задачу прямо в колонке, используется этап этой колонки, а не
 значение по умолчанию.
 
-### 2.5 События доски (`BoardEvent`)
+### 2.5 Студии, участники и права — `modules/studios`, `modules/projects/entities`
+
+```mermaid
+classDiagram
+    class Studio {
+      +string id
+      +string name
+      +Date createdAt
+      +toDto(myRole) StudioDto
+    }
+    class StudioMember {
+      +string studioId
+      +string userId
+      +StudioRole role
+      +Date joinedAt
+      +isHead() boolean
+      +ensureCanStopBeingHead(headsCount) void
+      +toDto(user) StudioMemberDto
+    }
+    class Project {
+      +string id
+      +string studioId
+      +string title
+      +toDto() ProjectDto
+      +toDetailsDto(myRole) ProjectDetailsDto
+    }
+    class ProjectMember {
+      +string projectId
+      +string userId
+      +Date joinedAt
+      +toDto(user) ProjectMemberDto
+    }
+    class ProjectPermissions {
+      <<static>>
+      +can(role: StudioRole, action: ProjectAction) boolean
+      +allowedActions(role) ProjectAction[]
+    }
+    class StudiosRepository
+    class ProjectsRepository
+    class IRepository~T~ {
+      <<interface>>
+    }
+    IRepository~T~ <|.. StudiosRepository
+    IRepository~T~ <|.. ProjectsRepository
+    Studio "1" o-- "1..*" StudioMember : сотрудники, ≥1 HEAD
+    Studio "1" o-- "*" Project
+    Project "1" o-- "*" ProjectMember : подключённые сотрудники
+    StudiosRepository --> Studio
+    StudiosRepository --> StudioMember
+    ProjectsRepository --> Project
+    ProjectsRepository --> ProjectMember
+```
+
+`StudioMember.ensureCanStopBeingHead` бросает `ValidationException` с кодом `LAST_HEAD`
+(FR-010). Сервис вызывает её внутри транзакции с блокировкой строки студии, поэтому
+инвариант держится и при одновременных запросах.
+
+Права — два уровня по роли в студии (FR-011):
+
+| Роль | VIEW | MOVE_TASKS | MANAGE_TASKS | MANAGE |
+|---|---|---|---|---|
+| `HEAD` | ✓ | ✓ | ✓ | ✓ |
+| `MEMBER` | ✓ | ✓ | — | — |
+
+Для проекта роль берётся из студии проекта. `ProjectAccessGuard` пускает руководителя
+студии в любой её проект, а сотрудника — только в подключённые. `StudioAccessGuard`
+пускает в студию только её сотрудников.
+
+### 2.6 События доски (`BoardEvent`)
 
 | type | payload |
 |---|---|
@@ -372,7 +506,8 @@ classDiagram
 | `task.updated` | Task |
 | `task.moved` | { taskId, stage, rank, version } |
 | `task.deleted` | { taskId } |
-| `member.added` / `member.updated` | ProjectMember |
+| `member.added` | ProjectMember |
+| `access.changed` | { userId } — у пользователя сменилась роль в студии |
 | `member.removed` | { userId } |
 
 Каждое событие содержит `projectId`, `actorId`, `occurredAt`. Подробнее — в

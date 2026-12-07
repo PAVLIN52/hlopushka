@@ -13,7 +13,7 @@
 | HTTP | Исключение |
 |---|---|
 | 400 | ValidationException |
-| 401 | нет действующей сессии |
+| 401 | UnauthorizedException (`AUTH_REQUIRED`) — нет действующей сессии |
 | 403 | AccessDeniedException |
 | 404 | NotFoundException |
 | 409 | ConflictException |
@@ -22,9 +22,15 @@
 
 ## Права
 
-Обозначения ролей в таблицах: **P** — продюсер, **E** — монтажёр, **C** — колорист,
-**Cl** — заказчик. Пользователь, который не состоит в проекте, на любой запрос к проекту
-получает `403 PROJECT_ACCESS_DENIED`. Если проекта не существует — `404`.
+Обозначения в таблицах: **Р** — руководитель студии, **С** — сотрудник студии, **У** —
+участник проекта (подключённый к нему сотрудник). Руководитель студии имеет доступ ко всем
+проектам своей студии, даже если не подключён к ним (FR-007, FR-011).
+
+- Пользователь, который не состоит в студии, на любой запрос к ней получает
+  `403 STUDIO_ACCESS_DENIED`. Если студии нет — `404 STUDIO_NOT_FOUND`.
+- Пользователь, который не подключён к проекту и не руководит его студией, на любой
+  запрос к проекту получает `403 PROJECT_ACCESS_DENIED`. Если проекта нет — `404`.
+- Действие только для руководителя, выполненное без этого права, — `403 ROLE_FORBIDDEN`.
 
 ---
 
@@ -43,27 +49,56 @@
 
 `user = { id, name, email, createdAt }`. Поле `passwordHash` не возвращается никогда.
 
+## Studios
+
+| Метод | Путь | Права | Тело | Ответ / ошибки |
+|---|---|---|---|---|
+| GET | `/studios` | любой вошедший | — | `200 StudioSummary[]` — только студии, где пользователь состоит (FR-007). Пустой массив — показать экран «Создать студию» |
+| POST | `/studios` | любой вошедший | `{ name }` | `201 Studio`, создатель становится руководителем (FR-006) |
+| GET | `/studios/:studioId` | Р С | — | `200 Studio` |
+| PATCH | `/studios/:studioId` | Р | `{ name }` | `200 Studio` |
+
+`Studio = { id, name, myRole, createdAt }`, `myRole` — `HEAD` или `MEMBER`.
+`StudioSummary = Studio & { membersCount, projectsCount }`, `projectsCount` — сколько
+проектов видит пользователь.
+
+## Studio members
+
+| Метод | Путь | Права | Тело | Ответ / ошибки |
+|---|---|---|---|---|
+| GET | `/studios/:studioId/members` | Р С | — | `200 StudioMember[]` (`{ user, role, joinedAt }`) в порядке добавления |
+| POST | `/studios/:studioId/members` | Р | `{ email, role? }`, `role` по умолчанию `MEMBER` | `201 StudioMember` · 404 `USER_NOT_FOUND` · 400 `MEMBER_ALREADY_EXISTS` |
+| PATCH | `/studios/:studioId/members/:userId` | Р | `{ role }` | `200 StudioMember` · 400 `LAST_HEAD` · 404 `MEMBER_NOT_FOUND` |
+| DELETE | `/studios/:studioId/members/:userId` | Р | — | `204` · 400 `LAST_HEAD` · 404 `MEMBER_NOT_FOUND`. Человек отключается от всех проектов студии, его задачи в них остаются без исполнителя |
+
+`user = { id, name, email }`.
+
 ## Projects
 
-| Метод | Путь | Роли | Тело | Ответ |
+| Метод | Путь | Права | Тело | Ответ / ошибки |
 |---|---|---|---|---|
-| GET | `/projects` | любой вошедший | — | `200 ProjectSummary[]` — только проекты, где пользователь участник (FR-007) |
-| POST | `/projects` | любой вошедший | `{ title, description?, dueDate? }` | `201 Project`, создатель становится PRODUCER |
-| GET | `/projects/:id` | P E C Cl | — | `200 Project & { myRole }` |
-| PATCH | `/projects/:id` | P | `{ title?, description?, dueDate? }` | `200 Project` |
+| GET | `/studios/:studioId/projects` | Р С | — | `200 ProjectSummary[]`: руководителю — все проекты студии, сотруднику — только те, к которым он подключён (FR-007) |
+| POST | `/studios/:studioId/projects` | Р | `{ title, description?, dueDate? }` | `201 ProjectDetails`, создатель подключается к проекту (FR-009) |
+| GET | `/projects/:id` | Р У | — | `200 ProjectDetails` |
+| PATCH | `/projects/:id` | Р | `{ title?, description?, dueDate? }` | `200 ProjectDetails` |
 
-## Members
+`ProjectDetails = Project & { studioId, myRole }`, где `myRole` — роль пользователя в
+студии проекта (`HEAD` или `MEMBER`): по ней фронтенд показывает или скрывает
+элементы управления. `ProjectSummary = ProjectDetails & { membersCount }`.
 
-| Метод | Путь | Роли | Тело | Ответ / ошибки |
+## Project members
+
+| Метод | Путь | Права | Тело | Ответ / ошибки |
 |---|---|---|---|---|
-| GET | `/projects/:id/members` | P E C Cl | — | `200 Member[]` (`{ user, role, joinedAt }`) |
-| POST | `/projects/:id/members` | P | `{ email, role }` | `201 Member` · 404 `USER_NOT_FOUND` · 400 `MEMBER_ALREADY_EXISTS` |
-| PATCH | `/projects/:id/members/:userId` | P | `{ role }` | `200 Member` · 400 `LAST_PRODUCER` |
-| DELETE | `/projects/:id/members/:userId` | P | — | `204` · 400 `LAST_PRODUCER`. Задачи, где этот пользователь был исполнителем, остаются без исполнителя |
+| GET | `/projects/:id/members` | Р У | — | `200 ProjectMember[]` (`{ user, joinedAt }`) |
+| POST | `/projects/:id/members` | Р | `{ userId }` | `201 ProjectMember` · 400 `NOT_STUDIO_MEMBER`, `MEMBER_ALREADY_EXISTS` |
+| DELETE | `/projects/:id/members/:userId` | Р | — | `204` · 404 `MEMBER_NOT_FOUND`. Задачи, где этот пользователь был исполнителем, остаются без исполнителя |
+
+Ролей в проекте нет, поэтому смены роли участника проекта тоже нет.
 
 ## Board & Tasks
 
-### GET `/projects/:id/board` — роли P E C Cl
+### GET `/projects/:id/board` — права Р У
 
 ```json
 {
@@ -83,12 +118,12 @@
 
 ### Задачи
 
-| Метод | Путь | Роли | Тело | Ответ / ошибки |
+| Метод | Путь | Права | Тело | Ответ / ошибки |
 |---|---|---|---|---|
-| POST | `/projects/:id/tasks` | P E C | `{ title, type, stage?, priority?, description?, assigneeId?, deadline?, beforeId?, afterId? }` | `201 { task, warnings[] }`. `warnings` содержит `DEADLINE_AFTER_PROJECT_DUE`, если дедлайн позже даты сдачи проекта · 400 `TASK_VALIDATION`, `ASSIGNEE_NOT_MEMBER` |
-| PATCH | `/projects/:id/tasks/:taskId` | P E C | `{ expectedVersion, title?, description?, type?, priority?, assigneeId?, deadline? }` | `200 { task, warnings[] }` · 409 `TASK_VERSION_CONFLICT`. Этап здесь **не** меняется, только через `/move` |
-| DELETE | `/projects/:id/tasks/:taskId` | **P** | — | `204` · 403 `ROLE_FORBIDDEN` для остальных ролей |
-| POST | `/projects/:id/tasks/:taskId/move` | P E C | `{ expectedVersion, toStage, beforeId?, afterId? }` | `200 { task, history: {canUndo, canRedo} }` · 400 `STAGE_TRANSITION_FORBIDDEN` · 409 `TASK_VERSION_CONFLICT` |
+| POST | `/projects/:id/tasks` | Р | `{ title, type, stage?, priority?, description?, assigneeId?, deadline?, beforeId?, afterId? }` | `201 { task, warnings[] }`. `warnings` содержит `DEADLINE_AFTER_PROJECT_DUE`, если дедлайн позже даты сдачи проекта · 400 `TASK_VALIDATION`, `ASSIGNEE_NOT_MEMBER` |
+| PATCH | `/projects/:id/tasks/:taskId` | Р | `{ expectedVersion, title?, description?, type?, priority?, assigneeId?, deadline? }` | `200 { task, warnings[] }` · 409 `TASK_VERSION_CONFLICT`. Этап здесь **не** меняется, только через `/move` |
+| DELETE | `/projects/:id/tasks/:taskId` | Р | — | `204` |
+| POST | `/projects/:id/tasks/:taskId/move` | Р У | `{ expectedVersion, toStage, beforeId?, afterId? }` | `200 { task, history: {canUndo, canRedo} }` · 400 `STAGE_TRANSITION_FORBIDDEN` · 409 `TASK_VERSION_CONFLICT` |
 
 Как задаётся позиция при перемещении:
 - `beforeId` / `afterId` — соседние карточки в целевой колонке; сервер вычисляет `rank`
@@ -100,13 +135,14 @@
 
 ### Отмена и повтор
 
-| Метод | Путь | Роли | Ответ / ошибки |
+| Метод | Путь | Права | Ответ / ошибки |
 |---|---|---|---|
-| POST | `/projects/:id/board/undo` | P E C | `200 { task, history }` · 400 `NOTHING_TO_UNDO` · 409 `TASK_VERSION_CONFLICT`, если задачу с тех пор изменил другой участник · 404 `TASK_NOT_FOUND`, если задачу удалили |
-| POST | `/projects/:id/board/redo` | P E C | аналогично, код пустой истории — `NOTHING_TO_REDO` |
+| POST | `/projects/:id/board/undo` | Р У | `200 { task, history }` · 400 `NOTHING_TO_UNDO` · 409 `TASK_VERSION_CONFLICT`, если задачу с тех пор изменил другой участник · 404 `TASK_NOT_FOUND`, если задачу удалили |
+| POST | `/projects/:id/board/redo` | Р У | аналогично, код пустой истории — `NOTHING_TO_REDO` |
 
 Если отмена отклонена из-за конфликта или удаления задачи, эта команда убирается из
 истории, чтобы при следующей отмене пользователь не получил ту же ошибку.
 
-Заказчик (**Cl**) на любой запрос изменения (POST, PATCH, DELETE задач, а также undo и redo)
-получает `403 ROLE_FORBIDDEN` (FR-011, SC-004).
+Участник проекта без прав руководителя на создание, изменение и удаление задач получает
+`403 ROLE_FORBIDDEN` (FR-011, SC-004). Перемещать задачи и пользоваться отменой и
+повтором он может.

@@ -8,7 +8,8 @@
 
 Первый инкремент MVP закладывает каркас монорепо и включает:
 - регистрацию и вход;
-- проекты с участниками и ролями (продюсер, монтажёр, колорист, заказчик);
+- студии (организации) с руководителями и сотрудниками, проекты студии и подключение к ним
+  сотрудников (без ролей в проекте; уточнение 2026-12-04, см. spec.md → Clarifications);
 - канбан-доску из 6 фиксированных этапов с перетаскиванием карточек;
 - правила переходов между этапами (паттерн State);
 - личные undo/redo на сервере (паттерн Command поверх `LinkedList<T>`);
@@ -51,8 +52,8 @@ Command, Factory Method, Observer и Singleton. Детали решений — 
 - один экземпляр бэкенда.
 
 **Scale/Scope**: учебный проект — до ~50 пользователей, до ~20 проектов, до 200 задач на
-доску. Примерно 6 экранов: вход, регистрация, список проектов, доска, карточка задачи,
-участники.
+доску. Примерно 9 экранов: вход, регистрация, создание студии, сотрудники студии, список
+проектов студии, доска, карточка задачи, участники проекта, переключатель студий в шапке.
 
 ## Constitution Check
 
@@ -60,16 +61,20 @@ Command, Factory Method, Observer и Singleton. Детали решений — 
 
 | # | Принцип | Как выполняется | До | После |
 |---|---|---|---|---|
-| I | Выделенное ООП-ядро | Всё из ООП-части лежит в `backend/src/core`. Socket.IO и логгер-адаптер — в `infrastructure`. Ядро не импортирует NestJS и Prisma. Юнит-тесты ядра запускаются без БД | ✅ | ✅ |
-| II | Дженерики | `IRepository<T>` реализуют три репозитория. `LinkedList<T>` хранит историю команд. `PriorityQueue<T>` используется в `DeadlineIterator` для списка просроченных задач | ✅ | ✅ |
-| III | Единая модель исключений | Иерархия `CustomException` + глобальный фильтр. Добавлен `ConflictException` (409) — это расширение иерархии, а не отступление от неё (R4) | ✅ | ✅ |
-| IV | Освобождение ресурсов | `PrismaService.onModuleDestroy` → `$disconnect`. Gateway закрывает сокеты в `onApplicationShutdown`. Очистка устаревших историй команд останавливается в `onModuleDestroy` | ✅ | ✅ |
+| I | Выделенное ООП-ядро | Всё из ООП-части лежит в `backend/src/core`. Socket.IO и логгер-адаптер — в `infrastructure`. Ядро не импортирует NestJS, Prisma и `modules`: абстрактная фабрика `TaskCreator<T extends ITaskLike>` в ядре, конкретные создатели и классы задач — в `modules/tasks/entities`; итераторы и команды работают через интерфейсы `ITaskLike` и `ITaskMover`. Юнит-тесты ядра запускаются без БД. ESLint запрещает импорты `@nestjs`, `@prisma` и `@/modules` в `core/**` | ✅ | ✅ (исправлено после /speckit-analyze) |
+| II | Дженерики | `IRepository<T>` реализуют четыре репозитория (пользователи, студии, проекты, задачи). `LinkedList<T>` хранит историю команд. `PriorityQueue<T>` используется в `DeadlineIterator` для списка просроченных задач | ✅ | ✅ |
+| III | Единая модель исключений | Иерархия `CustomException` + глобальный фильтр. Добавлены `ConflictException` (409) и `UnauthorizedException` (401, `AUTH_REQUIRED`) — это расширение иерархии, а не отступление от неё. `JwtAuthGuard` бросает только `UnauthorizedException` | ✅ | ✅ |
+| IV | Освобождение ресурсов | `PrismaService.onModuleDestroy` → `$disconnect`. Gateway закрывает сокеты в `onApplicationShutdown`. `BoardsService.dispose()` останавливает таймер очистки историй и вызывается из `onModuleDestroy` | ✅ | ✅ |
 | V | Паттерны по назначению | State — этапы; Command — undo/redo; Factory Method — типы задач; Observer — синхронизация доски; Singleton — логгер. Strategy и Proxy относятся к видео (инкременты 2 и 5) и здесь сознательно не появляются | ✅ | ✅ |
 | VI | Итераторы | `IIterator<T>` + `StageIterator` (вперёд и назад) + `DeadlineIterator`. Коды `ITERATOR_EMPTY` и `ITERATOR_EXHAUSTED` | ✅ | ✅ |
 | VII | Документируемость | UML классов и ER-диаграмма — в [data-model.md](data-model.md). Диаграмма последовательности — ниже. JSDoc на русском — обязательная часть задач в tasks.md | ✅ | ✅ |
-| VIII | Структура файлов | Дерево ниже повторяет принцип VIII один в один. Модули имеют стандартный состав | ✅ | ✅ |
+| VIII | Структура файлов | Дерево ниже соответствует принципу VIII (v1.3.0): ни в одном модуле нет файлов сверх стандартного набора. Модуль `studios` (уточнение 2026-12-04) собран из того же набора; его guard, декоратор и `uuid.pipe` лежат в `common/`. У `users` нет контроллера и dto, у `boards` — репозитория, dto и entities: эти модули им не нужны, конституция это допускает | ✅ | ✅ |
 
-**Итог:** нарушений нет, раздел Complexity Tracking не нужен.
+**Итог:** нарушений нет, раздел Complexity Tracking не нужен. Первая версия плана нарушала
+принципы I и VIII (фабрика в ядре зависела от модуля, состав модулей не совпадал); это
+исправлено по итогам `/speckit-analyze` вместе с патчем конституции до v1.2.1. После
+перехода на модель «студия» (конституция 1.3.0, 2026-12-04) проверка повторена: принципы
+I–VIII выполняются, новых отступлений нет.
 
 ### Диаграмма последовательности: перемещение карточки (принцип VII)
 
@@ -91,7 +96,7 @@ sequenceDiagram
     UI->>UI: оптимистично переносит карточку
     UI->>API: POST /tasks/:id/move {expectedVersion, toStage, beforeId}
     API->>S: move(user, projectId, dto)
-    S->>S: проверка роли (Cl → AccessDeniedException)
+    S->>S: проверка доступа (не участник и не руководитель → AccessDeniedException)
     S->>C: new MoveTaskCommand(from, to)
     S->>H: push(command)
     H->>C: execute()
@@ -148,19 +153,19 @@ specs/001-auth-projects-kanban/
 ├── .env.example
 ├── package.json                  # workspaces
 ├── shared/src/
-│   ├── enums.ts                  # Role, Stage, TaskType, Priority
-│   └── contracts/                # auth.ts, projects.ts, tasks.ts, board-events.ts
+│   ├── enums.ts                  # StudioRole, Stage, TaskType, Priority
+│   └── contracts/                # auth.ts, studios.ts, projects.ts, tasks.ts, board-events.ts
 ├── backend/
 │   ├── prisma/                   # schema.prisma, migrations/, seed.ts
 │   ├── src/
 │   │   ├── core/
-│   │   │   ├── exceptions/       # custom, not-found, validation, access-denied, conflict + index.ts
+│   │   │   ├── exceptions/       # custom, not-found, validation, access-denied, conflict, unauthorized + error-codes + index.ts
 │   │   │   ├── collections/      # repository.interface.ts, linked-list.ts, priority-queue.ts + index.ts
 │   │   │   ├── iterators/        # iterator.interface.ts, stage.iterator.ts, deadline.iterator.ts + index.ts
 │   │   │   └── patterns/
 │   │   │       ├── state/        # stage.state.ts, preproduction.state.ts … delivery.state.ts, task-stage.context.ts
 │   │   │       ├── command/      # command.interface.ts, move-task.command.ts, command-history.ts
-│   │   │       ├── factory/      # task.creator.ts, shooting-task.creator.ts …, task-creator.registry.ts
+│   │   │       ├── factory/      # task.creator.ts (абстрактный), task-creator.registry.ts
 │   │   │       ├── observer/     # subject.interface.ts, observer.interface.ts, board-event-bus.ts
 │   │   │       └── singleton/    # app.logger.ts
 │   │   ├── infrastructure/
@@ -169,27 +174,31 @@ specs/001-auth-projects-kanban/
 │   │   │   └── logger/           # nest-logger.adapter.ts, audit-log.observer.ts
 │   │   ├── common/
 │   │   │   ├── filters/          # custom-exception.filter.ts
-│   │   │   ├── guards/           # jwt-auth.guard.ts, project-role.guard.ts
-│   │   │   └── decorators/       # current-user.decorator.ts, roles.decorator.ts
+│   │   │   ├── guards/           # jwt-auth.guard.ts, studio-access.guard.ts, project-access.guard.ts
+│   │   │   ├── decorators/       # current-user, public, studio-access, project-access
+│   │   │   └── pipes/            # validation.pipe.ts, uuid.pipe.ts
 │   │   ├── modules/
 │   │   │   ├── auth/             # module, controller, service, repository(refresh sessions), dto/, entities/
 │   │   │   ├── users/            # module, service, repository, entities/
-│   │   │   ├── projects/         # module, controller, service, repository, dto/, entities/ (включая members)
+│   │   │   ├── studios/          # module, controller, service, repository, dto/, entities/ (студия и её сотрудники)
+│   │   │   ├── projects/         # module, controller, service, repository, dto/, entities/ (включая участников проекта)
 │   │   │   ├── boards/           # module, controller (board, undo, redo), service (история команд)
-│   │   │   └── tasks/            # module, controller, service, repository, dto/, entities/ (Task + 6 наследников)
+│   │   │   └── tasks/            # module, controller, service, repository, dto/, entities/ (Task + 6 наследников + 6 конкретных *.creator.ts)
 │   │   ├── config/
 │   │   ├── app.module.ts
 │   │   └── main.ts
 │   └── test/                     # e2e
 ├── frontend/src/
-│   ├── app/                      # (auth)/login, (auth)/register, projects/, projects/[id]/board, projects/[id]/members
+│   ├── app/                      # (auth)/login, (auth)/register, studios/new, studios/[studioId]/projects, studios/[studioId]/members, projects/[id]/board, projects/[id]/members
 │   ├── components/
 │   │   ├── ui/                   # shadcn
 │   │   ├── kanban/               # kanban-board, kanban-column, task-card, task-dialog, connection-banner
-│   │   └── projects/             # project-list, member-list, add-member-dialog
+│   │   ├── studios/              # studio-switcher, create-studio-form, studio-member-list, add-studio-member-dialog
+│   │   └── projects/             # project-list, create-project-dialog, project-member-list, add-project-member-dialog
 │   ├── features/
 │   │   ├── auth/                 # use-session, api
-│   │   ├── projects/             # use-projects, use-members, api
+│   │   ├── studios/              # use-studios, use-studio-members, api
+│   │   ├── projects/             # use-projects, use-project-members, use-permissions, api
 │   │   └── board/                # use-board, use-move-task, use-undo-redo, use-board-socket
 │   └── lib/                      # api-client.ts, socket-client.ts, query-client.ts
 └── docs/
@@ -198,8 +207,11 @@ specs/001-auth-projects-kanban/
 ```
 
 **Structure Decision**: веб-приложение в монорепо по принципу VIII.
-- Модуль `members` не выделен отдельно: участники — часть агрегата «проект», поэтому они
-  живут в `modules/projects`.
+- Студия — отдельный модуль `studios`: у неё своя таблица и свой состав (руководители и
+  сотрудники). Участники проекта — часть агрегата «проект», поэтому живут в
+  `modules/projects`. Проектам нужен сервис студий (кто руководитель), поэтому
+  `projects` зависит от `studios`, но не наоборот: при удалении сотрудника из студии
+  `studios` сам удаляет его участие в проектах в той же транзакции.
 - `boards` — отдельный модуль. Он не хранит свою таблицу: собирает доску из задач и
   управляет историей команд.
 
