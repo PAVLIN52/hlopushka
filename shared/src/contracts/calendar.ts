@@ -72,15 +72,25 @@ export interface CalendarTaskDeadlineDto {
   assignee: Pick<UserDto, 'id' | 'name'> | null;
 }
 
-/** Сводный ответ календаря студии (доступные проекты, смены и дедлайны задач). */
+/** Дата сдачи проекта для отображения в календаре. */
+export interface CalendarProjectDueDateDto {
+  projectId: string;
+  projectTitle: string;
+  /** Дата сдачи в формате `YYYY-MM-DD`. */
+  dueDate: string;
+}
+
+/** Сводный ответ календаря студии (доступные проекты, смены, дедлайны задач и даты сдачи проектов). */
 export interface StudioCalendarDto {
-  projects: Array<{ id: string; title: string }>;
+  projects: Array<{ id: string; title: string; dueDate: string | null }>;
   events: ProjectEventDto[];
   deadlines: CalendarTaskDeadlineDto[];
+  projectDueDates: CalendarProjectDueDateDto[];
 }
 
 /** Персональные ссылки подписки пользователя на `.ics`-фид. */
 export interface CalendarSubscriptionDto {
   feedUrl: string;
   webcalUrl: string;
+  googleCalendarUrl: string;
 }
