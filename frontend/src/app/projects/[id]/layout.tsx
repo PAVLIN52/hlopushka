@@ -23,7 +23,7 @@ function formatDueDate(dueDate: string): string {
   }).format(new Date(year, month - 1, day));
 }
 
-/** Общий layout проекта: шапка, дата сдачи, вкладки «Доска» и «Участники», обработка 403/404. */
+/** Общий layout проекта: шапка, дата сдачи, вкладки «Доска», «Календарь» и «Участники», обработка 403/404. */
 export default function ProjectLayout({ children }: { children: ReactNode }) {
   const params = useParams<{ id: string }>();
   const pathname = usePathname();
@@ -86,8 +86,10 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
 
   const project = projectQuery.data;
   const boardHref = `/projects/${project.id}/board`;
+  const calendarHref = `/projects/${project.id}/calendar`;
   const membersHref = `/projects/${project.id}/members`;
   const isBoardActive = pathname === boardHref || pathname.startsWith(`${boardHref}/`);
+  const isCalendarActive = pathname === calendarHref || pathname.startsWith(`${calendarHref}/`);
   const isMembersActive = pathname === membersHref || pathname.startsWith(`${membersHref}/`);
 
   return (
@@ -126,6 +128,17 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
             }
           >
             Доска
+          </Link>
+          <Link
+            href={calendarHref}
+            aria-current={isCalendarActive ? 'page' : undefined}
+            className={
+              isCalendarActive
+                ? 'border-b-2 border-primary px-3 py-2 text-sm font-medium text-foreground'
+                : 'border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground'
+            }
+          >
+            Календарь
           </Link>
           <Link
             href={membersHref}
