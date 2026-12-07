@@ -484,3 +484,68 @@ classDiagram
     CommandHistory~T~ *-- LinkedList~T~ : хранит журнал
     CommandHistory~T~ o-- ICommand~T~ : выполняет и отменяет
 ```
+
+---
+
+## 7. Итератор хронологии и паттерн Strategy для экспорта календаря (`backend/src/core/iterators/calendar-event.iterator.ts`, `backend/src/core/patterns/strategy`)
+
+В инкременте `002-calendar-shifts` доменное ядро расширено двумя компонентами (без зависимостей от NestJS, Prisma и почтовых библиотек):
+
+- **`CalendarEventIterator<T extends IChronologicalItem>`** (`IIterator<T>`, паттерн **Iterator**) упорядочивает смены и дедлайны по `startAt` (с детерминированными tie-breaker'ами `endAt` и `id`) и проверяет границы через `assertCanAdvance`.
+- **`ICalendarExportStrategy`** (паттерн **Strategy**) инкапсулирует сериализацию в RFC 5545 `.ics`:
+  - `IcsFeedExportStrategy` формирует `METHOD:PUBLISH` для персональной `webcal://`-подписки, используя `CalendarEventIterator`.
+  - `IcsInviteExportStrategy` формирует одиночные приглашения `METHOD:REQUEST` и отмены `METHOD:CANCEL` с полями `ORGANIZER`, `ATTENDEE` и `SEQUENCE`.
+  - `CalendarExporter` — контекст, позволяющий переключать стратегию во время выполнения.
+
+```mermaid
+classDiagram
+    class IIterator~T~ {
+        <<interface>>
+        +hasNext() boolean
+        +next() T
+        +reset() void
+    }
+
+    class IChronologicalItem {
+        <<interface>>
+        +string id
+        +Date startAt
+        +Date endAt
+    }
+
+    class CalendarEventIterator~T~ {
+        -T[] items
+        -number index
+        +CalendarEventIterator(items: Iterable~T~)
+        +hasNext() boolean
+        +next() T
+        +reset() void
+    }
+
+    class ICalendarExportStrategy {
+        <<interface>>
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class IcsFeedExportStrategy {
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class IcsInviteExportStrategy {
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class CalendarExporter {
+        -ICalendarExportStrategy strategy
+        +CalendarExporter(strategy: ICalendarExportStrategy)
+        +setStrategy(strategy: ICalendarExportStrategy) void
+        +build(payload: ICalendarExportPayload) string
+    }
+
+    IIterator~T~ <|.. CalendarEventIterator~T~
+    CalendarEventIterator~T~ ..> IChronologicalItem
+    ICalendarExportStrategy <|.. IcsFeedExportStrategy
+    ICalendarExportStrategy <|.. IcsInviteExportStrategy
+    IcsFeedExportStrategy ..> CalendarEventIterator : сортирует события
+    CalendarExporter o--> ICalendarExportStrategy : делегирует экспорт
+```
