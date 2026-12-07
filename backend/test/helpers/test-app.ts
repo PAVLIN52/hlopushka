@@ -20,7 +20,9 @@ export async function createTestApp(): Promise<INestApplication> {
 export async function resetDatabase(app: INestApplication): Promise<void> {
   await app
     .get(PrismaService)
-    .$executeRawUnsafe('TRUNCATE "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE');
+    .$executeRawUnsafe(
+      'TRUNCATE "ProjectEventParticipant", "ProjectEvent", "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE',
+    );
 }
 
 /** Зарегистрированный пользователь с «браузером», который хранит его cookie. */
