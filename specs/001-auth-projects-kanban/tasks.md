@@ -257,14 +257,14 @@ FR-021…023).
 
 ### Тесты ядра для User Story 5 (обязательны по принципу I) ⚠️
 
-- [ ] T085 [P] [US5] Тест `CommandHistory`: push/undo/redo, сброс повторов после новой команды, лимит 50 (самая старая вытесняется), `NOTHING_TO_UNDO`/`NOTHING_TO_REDO`, при ошибке `undo()` команда удаляется из истории, сценарий SC-006 «10 команд → 10 отмен → исходное состояние» в `backend/src/core/patterns/command/command-history.spec.ts`
-- [ ] T086 [P] [US5] Тест `MoveTaskCommand` с фейковым исполнителем: `undo` возвращает исходные этап и rank и передаёт `versionAfter` как `expectedVersion`; конфликт превращается в `ConflictException` в `backend/src/core/patterns/command/move-task.command.spec.ts`
+- [X] T085 [P] [US5] Тест `CommandHistory`: push/undo/redo, сброс повторов после новой команды, лимит 50 (самая старая вытесняется), `NOTHING_TO_UNDO`/`NOTHING_TO_REDO`, при ошибке `undo()` команда удаляется из истории, сценарий SC-006 «10 команд → 10 отмен → исходное состояние» в `backend/src/core/patterns/command/command-history.spec.ts`
+- [X] T086 [P] [US5] Тест `MoveTaskCommand` с фейковым исполнителем: `undo` возвращает исходные этап и rank и передаёт `versionAfter` как `expectedVersion`; конфликт превращается в `ConflictException` в `backend/src/core/patterns/command/move-task.command.spec.ts`
 
 ### Implementation for User Story 5
 
-- [ ] T087 [US5] `ICommand`, `MoveTaskCommand` (зависит от интерфейса `ITaskMover`, а не от сервиса) и `CommandHistory` поверх `LinkedList<ICommand>` (research.md R5) в `backend/src/core/patterns/command/command.interface.ts`, `move-task.command.ts`, `command-history.ts`, `index.ts`
-- [ ] T088 [US5] Хранилище историй в `BoardsService`: `Map<userId:projectId, CommandHistory>` (общая для вкладок пользователя, переживает обновление страницы — FR-019), очистка неактивных через 2 ч по таймеру; явный `dispose()` останавливает таймер и вызывается из `onModuleDestroy` (принцип IV). Методы `undo`/`redo`/`historyState` в `backend/src/modules/boards/boards.service.ts`
-- [ ] T089 [US5] Перенести выполнение перемещения в `MoveTaskCommand` через `BoardsService` (`TasksService` реализует `ITaskMover`); ответ `move` содержит `history`; эндпоинты `POST /projects/:id/board/undo` и `/redo` для PRODUCER/EDITOR/COLORIST в `backend/src/modules/boards/boards.controller.ts`, `backend/src/modules/tasks/tasks.service.ts`
+- [X] T087 [US5] `ICommand`, `MoveTaskCommand` (зависит от интерфейса `ITaskMover`, а не от сервиса) и `CommandHistory` поверх `LinkedList<ICommand>` (research.md R5) в `backend/src/core/patterns/command/command.interface.ts`, `move-task.command.ts`, `command-history.ts`, `index.ts`
+- [X] T088 [US5] Хранилище историй в `BoardsService`: `Map<userId:projectId, CommandHistory>` (общая для вкладок пользователя, переживает обновление страницы — FR-019), очистка неактивных через 2 ч по таймеру; явный `dispose()` останавливает таймер и вызывается из `onModuleDestroy` (принцип IV). Методы `undo`/`redo`/`historyState` в `backend/src/modules/boards/boards.service.ts`
+- [X] T089 [US5] Перенести выполнение перемещения в `MoveTaskCommand` через `BoardsService` (`TasksService` реализует `ITaskMover`); ответ `move` содержит `history`; эндпоинты `POST /projects/:id/board/undo` и `/redo` для PRODUCER/EDITOR/COLORIST в `backend/src/modules/boards/boards.controller.ts`, `backend/src/modules/tasks/tasks.service.ts`
 - [ ] T090 [US5] Хук `useUndoRedo`: кнопки и сочетания Cmd/Ctrl+Z и Cmd/Ctrl+Shift+Z, неактивность по `history`, toast при отказе с перечитыванием доски в `frontend/src/features/board/use-undo-redo.ts`
 - [ ] T091 [US5] Кнопки «Отменить» и «Повторить» в панели доски в `frontend/src/components/kanban/board-toolbar.tsx` и `frontend/src/app/projects/[id]/board/page.tsx`
 
