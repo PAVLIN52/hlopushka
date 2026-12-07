@@ -71,14 +71,19 @@ export class StudiosController {
     @Param('studioId') studioId: string,
     @Param('userId', MEMBER_ID) userId: string,
     @Body() dto: UpdateStudioMemberRoleDto,
+    @CurrentUser() actor: AuthenticatedUser,
   ): Promise<StudioMemberDto> {
-    return toMemberDto(await this.studios.changeMemberRole(studioId, userId, dto.role));
+    return toMemberDto(await this.studios.changeMemberRole(studioId, userId, dto.role, actor.id));
   }
 
   @Delete(':studioId/members/:userId')
   @StudioAccess(ProjectAction.MANAGE)
   @HttpCode(HttpStatus.NO_CONTENT)
-  public async removeMember(@Param('studioId') studioId: string, @Param('userId', MEMBER_ID) userId: string): Promise<void> {
-    await this.studios.removeMember(studioId, userId);
+  public async removeMember(
+    @Param('studioId') studioId: string,
+    @Param('userId', MEMBER_ID) userId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<void> {
+    await this.studios.removeMember(studioId, userId, actor.id);
   }
 }

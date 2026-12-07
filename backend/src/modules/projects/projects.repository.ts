@@ -87,10 +87,25 @@ export class ProjectsRepository implements IRepository<Project, CreateProjectDat
   }
 
   /** @throws ValidationException `MEMBER_ALREADY_EXISTS`, если пара (проект, пользователь) уже есть */
-  public async addMember(projectId: string, userId: string): Promise<MemberDetails> {
+  public async addMember(projectId: string, userId: string, studioId: string): Promise<MemberDetails> {
     try {
-      const row = await this.prisma.projectMember.create({ data: { projectId, userId }, include: WITH_USER });
-      return this.toMemberDetails(row);
+      return await this.prisma.$transaction(async (tx) => {
+        // Удаление сотрудника из студии удерживает FOR UPDATE на той же строке.
+        await tx.$queryRaw`SELECT id FROM "Studio" WHERE id = ${studioId}::uuid FOR KEY SHARE`;
+        const studioMember = await tx.studioMember.findUnique({
+          where: { studioId_userId: { studioId, userId } },
+          select: { userId: true },
+        });
+        if (!studioMember) {
+          throw new ValidationException(
+            'Подключить к проекту можно только сотрудника студии',
+            { userId },
+            ErrorCodes.NOT_STUDIO_MEMBER,
+          );
+        }
+        const row = await tx.projectMember.create({ data: { projectId, userId }, include: WITH_USER });
+        return this.toMemberDetails(row);
+      });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ValidationException('Пользователь уже подключён к проекту', { userId }, ErrorCodes.MEMBER_ALREADY_EXISTS);

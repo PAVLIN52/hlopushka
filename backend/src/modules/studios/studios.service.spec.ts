@@ -1,6 +1,7 @@
 import { StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import { BoardEventBus } from '@/core/patterns/observer';
 
 import { User } from '@/modules/users/entities/user.entity';
 import { UsersService } from '@/modules/users/users.service';
@@ -19,6 +20,7 @@ class FakeStudiosRepository {
   /** Кого убрали из студии вместе с проектами и задачами. */
   public readonly removed: string[] = [];
   public transactions = 0;
+  public transactionActive = false;
 
   public async findById(id: string): Promise<Studio | null> {
     return id === STUDIO_ID ? new Studio(STUDIO_ID, 'Кадр', JOINED_AT, JOINED_AT) : null;
@@ -36,18 +38,24 @@ class FakeStudiosRepository {
 
   public async changeMembers<T>(studioId: string, work: (members: IStudioMembersTransaction) => Promise<T>): Promise<T> {
     this.transactions += 1;
-    return work({
-      findMember: (userId) => this.findMember(studioId, userId),
-      countHeads: async () => [...this.roles.values()].filter((role) => role === StudioRole.HEAD).length,
-      updateRole: async (userId, role) => {
-        this.roles.set(userId, role);
-        return this.details(userId);
-      },
-      removeMember: async (userId) => {
-        this.roles.delete(userId);
-        this.removed.push(userId);
-      },
-    });
+    this.transactionActive = true;
+    try {
+      return await work({
+        findMember: (userId) => this.findMember(studioId, userId),
+        countHeads: async () => [...this.roles.values()].filter((role) => role === StudioRole.HEAD).length,
+        findProjectIds: async (connectedUserId) => (connectedUserId ? ['connected'] : ['connected', 'unconnected']),
+        updateRole: async (userId, role) => {
+          this.roles.set(userId, role);
+          return this.details(userId);
+        },
+        removeMember: async (userId) => {
+          this.roles.delete(userId);
+          this.removed.push(userId);
+        },
+      });
+    } finally {
+      this.transactionActive = false;
+    }
   }
 
   private details(userId: string): StudioMemberDetails {
@@ -72,12 +80,17 @@ class FakeUsersService {
 describe('StudiosService — состав студии (FR-008…FR-010)', () => {
   let repo: FakeStudiosRepository;
   let service: StudiosService;
+  let notify: jest.SpyInstance;
 
   beforeEach(() => {
     repo = new FakeStudiosRepository();
     repo.roles.set('anya', StudioRole.HEAD);
     const users = new FakeUsersService({ 'borya@x.ru': 'borya', 'anya@x.ru': 'anya' });
-    service = new StudiosService(repo as unknown as StudiosRepository, users as unknown as UsersService);
+    const events = new BoardEventBus();
+    notify = jest.spyOn(events, 'notify').mockImplementation(async () => {
+      expect(repo.transactionActive).toBe(false);
+    });
+    service = new StudiosService(repo as unknown as StudiosRepository, users as unknown as UsersService, events);
   });
 
   describe('addMember', () => {
@@ -110,14 +123,22 @@ describe('StudiosService — состав студии (FR-008…FR-010)', () =>
     it('назначает сотрудника руководителем в транзакции', async () => {
       repo.roles.set('borya', StudioRole.MEMBER);
 
-      const changed = await service.changeMemberRole(STUDIO_ID, 'borya', StudioRole.HEAD);
+      const changed = await service.changeMemberRole(STUDIO_ID, 'borya', StudioRole.HEAD, 'anya');
 
       expect(changed.member.role).toBe(StudioRole.HEAD);
       expect(repo.transactions).toBe(1);
+      expect(notify.mock.calls.map(([event]) => event.projectId)).toEqual(['connected', 'unconnected']);
+      expect(notify).toHaveBeenCalledWith({
+        type: 'access.changed',
+        projectId: 'connected',
+        actorId: 'anya',
+        occurredAt: expect.any(String),
+        payload: { userId: 'borya' },
+      });
     });
 
     it('последний руководитель не может снять с себя роль → LAST_HEAD', async () => {
-      await expect(service.changeMemberRole(STUDIO_ID, 'anya', StudioRole.MEMBER)).rejects.toMatchObject({
+      await expect(service.changeMemberRole(STUDIO_ID, 'anya', StudioRole.MEMBER, 'anya')).rejects.toMatchObject({
         code: ErrorCodes.LAST_HEAD,
       });
       expect(repo.roles.get('anya')).toBe(StudioRole.HEAD);
@@ -126,13 +147,18 @@ describe('StudiosService — состав студии (FR-008…FR-010)', () =>
     it('руководитель может снять с себя роль, если есть второй', async () => {
       repo.roles.set('borya', StudioRole.HEAD);
 
-      await service.changeMemberRole(STUDIO_ID, 'anya', StudioRole.MEMBER);
+      await service.changeMemberRole(STUDIO_ID, 'anya', StudioRole.MEMBER, 'anya');
 
       expect(repo.roles.get('anya')).toBe(StudioRole.MEMBER);
     });
 
+    it('не публикует событие, если роль осталась прежней', async () => {
+      await service.changeMemberRole(STUDIO_ID, 'anya', StudioRole.HEAD, 'anya');
+      expect(notify).not.toHaveBeenCalled();
+    });
+
     it('не в студии → MEMBER_NOT_FOUND', async () => {
-      await expect(service.changeMemberRole(STUDIO_ID, 'ghost', StudioRole.HEAD)).rejects.toMatchObject({
+      await expect(service.changeMemberRole(STUDIO_ID, 'ghost', StudioRole.HEAD, 'anya')).rejects.toMatchObject({
         code: ErrorCodes.MEMBER_NOT_FOUND,
       });
     });
@@ -142,19 +168,36 @@ describe('StudiosService — состав студии (FR-008…FR-010)', () =>
     it('удаляет сотрудника вместе с участием в проектах', async () => {
       repo.roles.set('borya', StudioRole.MEMBER);
 
-      await service.removeMember(STUDIO_ID, 'borya');
+      await service.removeMember(STUDIO_ID, 'borya', 'anya');
 
       expect(repo.roles.has('borya')).toBe(false);
       expect(repo.removed).toEqual(['borya']);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith({
+        type: 'member.removed',
+        projectId: 'connected',
+        actorId: 'anya',
+        occurredAt: expect.any(String),
+        payload: { userId: 'borya' },
+      });
+    });
+
+    it('публикует удаление руководителя и для проектов без его явного участия', async () => {
+      repo.roles.set('borya', StudioRole.HEAD);
+
+      await service.removeMember(STUDIO_ID, 'borya', 'anya');
+
+      expect(notify.mock.calls.map(([event]) => event.projectId)).toEqual(['connected', 'unconnected']);
     });
 
     it('последнего руководителя удалить нельзя → LAST_HEAD', async () => {
-      await expect(service.removeMember(STUDIO_ID, 'anya')).rejects.toMatchObject({ code: ErrorCodes.LAST_HEAD });
+      await expect(service.removeMember(STUDIO_ID, 'anya', 'anya')).rejects.toMatchObject({ code: ErrorCodes.LAST_HEAD });
       expect(repo.roles.has('anya')).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
     });
 
     it('не в студии → MEMBER_NOT_FOUND', async () => {
-      await expect(service.removeMember(STUDIO_ID, 'ghost')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_NOT_FOUND });
+      await expect(service.removeMember(STUDIO_ID, 'ghost', 'anya')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_NOT_FOUND });
     });
   });
 

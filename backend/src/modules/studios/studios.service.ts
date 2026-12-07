@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import { BoardEventBus } from '@/core/patterns/observer';
 
 import { IStudioAccessResolver, StudioMembership } from '@/common/guards/studio-access.interface';
 
@@ -23,6 +24,7 @@ export class StudiosService implements IStudioAccessResolver {
   constructor(
     private readonly studios: StudiosRepository,
     private readonly users: UsersService,
+    private readonly events: BoardEventBus,
   ) {}
 
   /** Создаёт студию; создатель становится руководителем (FR-006). */
@@ -72,12 +74,21 @@ export class StudiosService implements IStudioAccessResolver {
    * @throws NotFoundException `MEMBER_NOT_FOUND`
    * @throws ValidationException `LAST_HEAD` — последний руководитель теряет роль (FR-010)
    */
-  public async changeMemberRole(studioId: string, userId: string, role: StudioRole): Promise<StudioMemberDetails> {
-    return this.studios.changeMembers(studioId, async (members) => {
+  public async changeMemberRole(
+    studioId: string,
+    userId: string,
+    role: StudioRole,
+    actorId: string,
+  ): Promise<StudioMemberDetails> {
+    const { details, projectIds } = await this.studios.changeMembers(studioId, async (members) => {
       const member = await this.requireMember(members, userId);
       if (role !== StudioRole.HEAD) member.ensureCanStopBeingHead(await members.countHeads());
-      return members.updateRole(userId, role);
+      const details = await members.updateRole(userId, role);
+      const projectIds = member.role === role ? [] : await members.findProjectIds();
+      return { details, projectIds };
     });
+    await this.notifyProjects(projectIds, 'access.changed', actorId, details.member.userId);
+    return details;
   }
 
   /**
@@ -87,12 +98,15 @@ export class StudiosService implements IStudioAccessResolver {
    * @throws NotFoundException `MEMBER_NOT_FOUND`
    * @throws ValidationException `LAST_HEAD` — удаляют последнего руководителя (FR-010)
    */
-  public async removeMember(studioId: string, userId: string): Promise<void> {
-    await this.studios.changeMembers(studioId, async (members) => {
+  public async removeMember(studioId: string, userId: string, actorId: string): Promise<void> {
+    const { projectIds, removedUserId } = await this.studios.changeMembers(studioId, async (members) => {
       const member = await this.requireMember(members, userId);
       member.ensureCanStopBeingHead(await members.countHeads());
-      await members.removeMember(userId);
+      const projectIds = await members.findProjectIds(member.isHead() ? undefined : member.userId);
+      await members.removeMember(member.userId);
+      return { projectIds, removedUserId: member.userId };
     });
+    await this.notifyProjects(projectIds, 'member.removed', actorId, removedUserId);
   }
 
   /** Роль пользователя в студии или `null`, если он в ней не состоит. */
@@ -110,6 +124,18 @@ export class StudiosService implements IStudioAccessResolver {
 
   public can(role: StudioRole, action: ProjectAction): boolean {
     return ProjectPermissions.can(role, action);
+  }
+
+  private async notifyProjects(
+    projectIds: string[],
+    type: 'access.changed' | 'member.removed',
+    actorId: string,
+    userId: string,
+  ): Promise<void> {
+    const occurredAt = new Date().toISOString();
+    await Promise.all(
+      projectIds.map((projectId) => this.events.notify({ type, projectId, actorId, occurredAt, payload: { userId } })),
+    );
   }
 
   private async requireMember(members: IStudioMembersTransaction, userId: string): Promise<StudioMember> {

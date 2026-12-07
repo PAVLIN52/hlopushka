@@ -33,6 +33,7 @@ export interface StudioMemberDetails {
 export interface IStudioMembersTransaction {
   findMember(userId: string): Promise<StudioMember | null>;
   countHeads(): Promise<number>;
+  findProjectIds(connectedUserId?: string): Promise<string[]>;
   updateRole(userId: string, role: StudioRole): Promise<StudioMemberDetails>;
   /**
    * Удаляет сотрудника из студии, отключает его от всех её проектов и снимает с задач в них
@@ -144,6 +145,13 @@ export class StudiosRepository implements IRepository<Studio, CreateStudioData, 
           return row ? this.toMember(row) : null;
         },
         countHeads: () => tx.studioMember.count({ where: { studioId, role: StudioRole.HEAD } }),
+        findProjectIds: async (connectedUserId) => {
+          const projects = await tx.project.findMany({
+            where: { studioId, ...(connectedUserId ? { members: { some: { userId: connectedUserId } } } : {}) },
+            select: { id: true },
+          });
+          return projects.map(({ id }) => id);
+        },
         updateRole: async (userId, role) =>
           this.toMemberDetails(await tx.studioMember.update({ where: where(userId), data: { role }, include: WITH_USER })),
         removeMember: async (userId) => {

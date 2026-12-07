@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { ProjectAction, StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import { BoardEventBus } from '@/core/patterns/observer';
 
 import { IProjectAccessResolver, ProjectMembership } from '@/common/guards/project-access.interface';
 import { StudioMembership } from '@/common/guards/studio-access.interface';
@@ -25,6 +26,7 @@ export class ProjectsService implements IProjectAccessResolver {
   constructor(
     private readonly projects: ProjectsRepository,
     private readonly studios: StudiosService,
+    private readonly events: BoardEventBus,
   ) {}
 
   /** Создаёт проект в студии; создатель подключается к нему (FR-009). */
@@ -71,7 +73,7 @@ export class ProjectsService implements IProjectAccessResolver {
    * @throws ValidationException `NOT_STUDIO_MEMBER` — человек не состоит в студии проекта
    * @throws ValidationException `MEMBER_ALREADY_EXISTS`
    */
-  public async addMember(projectId: string, userId: string): Promise<MemberDetails> {
+  public async addMember(projectId: string, userId: string, actorId: string): Promise<MemberDetails> {
     const project = await this.getById(projectId);
     if (!(await this.studios.findRole(project.studioId, userId))) {
       throw new ValidationException(
@@ -83,7 +85,15 @@ export class ProjectsService implements IProjectAccessResolver {
     if (await this.projects.findMember(projectId, userId)) {
       throw new ValidationException('Пользователь уже подключён к проекту', { userId }, ErrorCodes.MEMBER_ALREADY_EXISTS);
     }
-    return this.projects.addMember(projectId, userId);
+    const details = await this.projects.addMember(projectId, userId, project.studioId);
+    await this.events.notify({
+      type: 'member.added',
+      projectId: details.member.projectId,
+      actorId,
+      occurredAt: new Date().toISOString(),
+      payload: details.member.toDto(details.user),
+    });
+    return details;
   }
 
   /**
@@ -91,8 +101,15 @@ export class ProjectsService implements IProjectAccessResolver {
    *
    * @throws NotFoundException `MEMBER_NOT_FOUND`
    */
-  public async removeMember(projectId: string, userId: string): Promise<void> {
+  public async removeMember(projectId: string, userId: string, actorId: string): Promise<void> {
     await this.projects.removeMember(projectId, userId);
+    await this.events.notify({
+      type: 'member.removed',
+      projectId: projectId.toLowerCase(),
+      actorId,
+      occurredAt: new Date().toISOString(),
+      payload: { userId: userId.toLowerCase() },
+    });
   }
 
   /**
