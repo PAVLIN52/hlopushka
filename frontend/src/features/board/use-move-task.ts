@@ -124,7 +124,7 @@ export function applyServerMove(board: BoardDto, data: TaskMoveResponse): BoardD
     .flatMap((column) => column.tasks)
     .find((task) => task.id === data.task.id);
   if (existing && existing.version > data.task.version) {
-    return { ...board, history: data.history };
+    return board;
   }
 
   const columns: BoardColumnDto[] = board.columns.map((column) => {
@@ -181,25 +181,17 @@ export function useMoveTask(projectId: string) {
         } else {
           toast.error(error.message);
         }
-        return;
-      }
-
-      if (
+      } else if (
         error instanceof ApiRequestError &&
         (error.status === 409 || error.code === 'TASK_VERSION_CONFLICT')
       ) {
         toast.error(error.message || 'Карточка была изменена другим участником');
-        void queryClient.invalidateQueries({ queryKey: boardKey(projectId) });
-        return;
-      }
-
-      if (error instanceof ApiRequestError) {
+      } else if (error instanceof ApiRequestError) {
         toast.error(error.message);
-        void queryClient.invalidateQueries({ queryKey: boardKey(projectId) });
-        return;
+      } else {
+        toast.error('Не удалось переместить задачу');
       }
 
-      toast.error('Не удалось переместить задачу');
       void queryClient.invalidateQueries({ queryKey: boardKey(projectId) });
     },
 

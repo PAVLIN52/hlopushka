@@ -3,7 +3,7 @@
 import { Calendar } from 'lucide-react';
 import Link from 'next/link';
 import { useParams, usePathname } from 'next/navigation';
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -31,6 +31,16 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
 
   const projectQuery = useProject(projectId);
   const { isHead } = usePermissions(projectQuery.data?.myRole);
+  const studioId = projectQuery.data?.studioId;
+
+  useEffect(() => {
+    if (!studioId) return;
+    try {
+      window.sessionStorage.setItem('hlopushka:lastStudioId', studioId);
+    } catch {
+      // Хранилище может быть недоступно в приватном режиме — игнорируем.
+    }
+  }, [studioId]);
 
   if (projectQuery.isPending) {
     return (

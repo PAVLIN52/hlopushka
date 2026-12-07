@@ -16,17 +16,21 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 
+import { useProject } from '@/features/projects/use-projects';
 import { useStudios } from '@/features/studios/use-studios';
 
 /** Переключатель студий в шапке (US2-8, FR-006, FR-007). */
 export function StudioSwitcher() {
   const { data: studios } = useStudios();
-  const params = useParams<{ studioId?: string }>();
+  const params = useParams<{ studioId?: string; id?: string }>();
+  const studioParam = typeof params.studioId === 'string' ? params.studioId : undefined;
+  const projectParam = !studioParam && typeof params.id === 'string' ? params.id : undefined;
+  const projectQuery = useProject(projectParam);
   const router = useRouter();
 
   if (!studios || studios.length === 0) return null;
 
-  const activeStudioId = typeof params.studioId === 'string' ? params.studioId : undefined;
+  const activeStudioId = studioParam ?? projectQuery.data?.studioId;
   const activeStudio = studios.find((studio) => studio.id === activeStudioId) ?? studios[0];
 
   const handleSelect = (studioId: string) => {

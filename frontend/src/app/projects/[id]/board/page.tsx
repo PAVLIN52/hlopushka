@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
 
 import type { Stage, TaskDto } from '@hlopushka/shared';
 
@@ -36,8 +37,31 @@ export default function ProjectBoardPage() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogMode, setDialogMode] = useState<'create' | 'edit'>('create');
-  const [selectedTask, setSelectedTask] = useState<TaskDto | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [initialStage, setInitialStage] = useState<Stage | undefined>(undefined);
+
+  const selectedTask = useMemo<TaskDto | null>(() => {
+    if (!selectedTaskId || !boardQuery.data) return null;
+    for (const column of boardQuery.data.columns) {
+      const found = column.tasks.find((task) => task.id === selectedTaskId);
+      if (found) return found;
+    }
+    return null;
+  }, [boardQuery.data, selectedTaskId]);
+
+  useEffect(() => {
+    if (dialogOpen && dialogMode === 'edit' && selectedTaskId && boardQuery.data && !selectedTask) {
+      setDialogOpen(false);
+      setSelectedTaskId(null);
+      toast.info('Задача была удалена');
+    }
+  }, [boardQuery.data, dialogMode, dialogOpen, selectedTask, selectedTaskId]);
+
+  useEffect(() => {
+    if (dialogOpen && dialogMode === 'create' && !permissions.canManageTasks) {
+      setDialogOpen(false);
+    }
+  }, [dialogMode, dialogOpen, permissions.canManageTasks]);
 
   const canUndo = boardQuery.data?.history.canUndo ?? false;
   const canRedo = boardQuery.data?.history.canRedo ?? false;
@@ -78,16 +102,23 @@ export default function ProjectBoardPage() {
   const handleOpenCreate = (stage?: Stage) => {
     if (!canManageTasks) return;
     setDialogMode('create');
-    setSelectedTask(null);
+    setSelectedTaskId(null);
     setInitialStage(stage);
     setDialogOpen(true);
   };
 
   const handleSelectTask = (task: TaskDto) => {
     setDialogMode('edit');
-    setSelectedTask(task);
+    setSelectedTaskId(task.id);
     setInitialStage(undefined);
     setDialogOpen(true);
+  };
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    setDialogOpen(nextOpen);
+    if (!nextOpen) {
+      setSelectedTaskId(null);
+    }
   };
 
   return (
@@ -140,7 +171,7 @@ export default function ProjectBoardPage() {
         projectId={project.id}
         projectDueDate={project.dueDate}
         open={dialogOpen && !boardSocket.accessRevoked && (dialogMode === 'edit' || canManageTasks)}
-        onOpenChange={setDialogOpen}
+        onOpenChange={handleDialogOpenChange}
         mode={dialogMode}
         task={selectedTask}
         initialStage={initialStage}

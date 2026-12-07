@@ -1,7 +1,7 @@
 'use client';
 
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 
 import type { BoardDto } from '@hlopushka/shared';
@@ -60,6 +60,7 @@ export function useUndoRedo(
   { canUndo, canRedo, enabled = true }: UseUndoRedoOptions,
 ): UseUndoRedoResult {
   const queryClient = useQueryClient();
+  const inFlightRef = useRef(false);
 
   const applyResult = useCallback(
     (data: TaskMoveResponse) => {
@@ -82,23 +83,31 @@ export function useUndoRedo(
     mutationFn: () => boardApi.undoBoard(projectId),
     onSuccess: applyResult,
     onError: (error) => handleFailure('undo', error),
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
 
   const redoMutation = useMutation<TaskMoveResponse, Error>({
     mutationFn: () => boardApi.redoBoard(projectId),
     onSuccess: applyResult,
     onError: (error) => handleFailure('redo', error),
+    onSettled: () => {
+      inFlightRef.current = false;
+    },
   });
 
   const isPending = undoMutation.isPending || redoMutation.isPending;
 
   const undo = useCallback(() => {
-    if (!enabled || !canUndo || isPending) return;
+    if (!enabled || !canUndo || isPending || inFlightRef.current) return;
+    inFlightRef.current = true;
     undoMutation.mutate();
   }, [canUndo, enabled, isPending, undoMutation]);
 
   const redo = useCallback(() => {
-    if (!enabled || !canRedo || isPending) return;
+    if (!enabled || !canRedo || isPending || inFlightRef.current) return;
+    inFlightRef.current = true;
     redoMutation.mutate();
   }, [canRedo, enabled, isPending, redoMutation]);
 
@@ -106,7 +115,7 @@ export function useUndoRedo(
     if (!enabled) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.altKey || isEditableTarget(event.target)) return;
+      if (event.repeat || event.altKey || isEditableTarget(event.target)) return;
 
       const hasPrimaryModifier = event.metaKey || event.ctrlKey;
       if (!hasPrimaryModifier) return;

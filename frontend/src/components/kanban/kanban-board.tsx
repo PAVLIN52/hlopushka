@@ -185,7 +185,7 @@ export function KanbanBoard({
       targetStage = over.id;
       targetTasks =
         activeLoc.stage === targetStage
-          ? columns[targetStage]
+          ? [...columns[targetStage].filter((task) => task.id !== activeId), activeLoc.task]
           : [...columns[targetStage], activeLoc.task];
     } else {
       const overLoc = findTaskLocation(columns, overId);

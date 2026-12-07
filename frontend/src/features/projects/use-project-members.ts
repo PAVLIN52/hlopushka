@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import type { AddProjectMemberDto, ProjectMemberDto } from '@hlopushka/shared';
 
+import { boardKey } from '@/features/board/use-board';
 import { STUDIOS_KEY } from '@/features/studios/use-studios';
 
 import { projectsApi } from './api';
@@ -39,6 +40,7 @@ export function useRemoveProjectMember(projectId: string) {
     mutationFn: (userId: string) => projectsApi.removeMember(projectId, userId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: projectMembersKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: boardKey(projectId) });
       void queryClient.invalidateQueries({ queryKey: STUDIOS_KEY });
     },
   });

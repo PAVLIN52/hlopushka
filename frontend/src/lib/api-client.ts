@@ -21,10 +21,14 @@ export class ApiRequestError extends Error {
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
 
+/** Публичные и мутирующие эндпоинты авторизации, для которых 401 не должен запускать refresh. */
+const NO_REFRESH_PATHS = new Set(['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout']);
+
 /** Один общий запрос на обновление сессии, даже если 401 пришёл сразу нескольким запросам. */
 let refreshing: Promise<boolean> | null = null;
 
-async function refreshSession(): Promise<boolean> {
+/** Обновляет access-cookie через `/auth/refresh` с дедупликацией параллельных вызовов. */
+export async function refreshSession(): Promise<boolean> {
   refreshing ??= fetch(`${API_URL}/auth/refresh`, { method: 'POST', credentials: 'include' })
     .then((r) => r.ok)
     .catch(() => false)
@@ -56,7 +60,7 @@ export async function apiRequest<T>(method: Method, path: string, body?: unknown
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-  if (response.status === 401 && retry && !path.startsWith('/auth/')) {
+  if (response.status === 401 && retry && !NO_REFRESH_PATHS.has(path)) {
     if (await refreshSession()) return apiRequest<T>(method, path, body, false);
   }
   if (!response.ok) throw await toError(response);
