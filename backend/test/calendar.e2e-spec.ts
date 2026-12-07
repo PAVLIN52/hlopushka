@@ -56,7 +56,7 @@ describe('Календарь смен, RSVP, сводный календарь �
     await addToStudio(head, studioId, member, StudioRole.MEMBER);
     await addToStudio(head, studioId, otherMember, StudioRole.MEMBER);
 
-    projectA = await createProject(head, studioId, { title: 'Клип' });
+    projectA = await createProject(head, studioId, { title: 'Клип', dueDate: '2026-12-28' });
     projectB = await createProject(head, studioId, { title: 'Реклама' });
     await connect(head, projectA, member);
     // Вика состоит в студии, но подключена только к проекту B, а не к проекту A.
@@ -231,6 +231,9 @@ describe('Календарь смен, RSVP, сводный календарь �
       expect(memberCal.projects.map((p) => p.id)).toEqual([projectA]);
       expect(memberCal.events.map((e) => e.title)).toEqual(['Смена Клип']);
       expect(memberCal.deadlines.map((d) => d.title)).toEqual(['Сдать монтаж клипа']);
+      expect(memberCal.projectDueDates).toEqual([
+        { projectId: projectA, projectTitle: 'Клип', dueDate: '2026-12-28' },
+      ]);
 
       // Попытка MEMBER отфильтровать по проекту B → 403.
       await member.agent.get(`/api/studios/${studioId}/calendar?projectId=${projectB}`).expect(403);
@@ -313,6 +316,7 @@ describe('Календарь смен, RSVP, сводный календарь �
       const sub = subRes.body as CalendarSubscriptionDto;
       expect(sub.feedUrl).toMatch(/\/api\/calendar\/[0-9a-f]{64}\.ics$/);
       expect(sub.webcalUrl.startsWith('webcal://')).toBe(true);
+      expect(sub.googleCalendarUrl).toContain('https://calendar.google.com/calendar/r?cid=');
 
       const tokenPath = new URL(sub.feedUrl).pathname;
 
@@ -324,6 +328,12 @@ describe('Календарь смен, RSVP, сводный календарь �
       expect(feedRes.text).toContain('METHOD:PUBLISH');
       expect(feedRes.text).toContain(`UID:event-${boryaEvent.id}@hlopushka`);
       expect(feedRes.text).toContain(`UID:task-${boryaTask.id}@hlopushka`);
+      expect(feedRes.text).toContain(`UID:project-due-${projectA}@hlopushka`);
+      expect(feedRes.text).toContain('[Сдача проекта] Клип');
+
+      // Скачивание файла ?download=1 отдаёт attachment.
+      const downloadRes = await request(app.getHttpServer()).get(`${tokenPath}?download=1`).expect(200);
+      expect(downloadRes.headers['content-disposition']).toContain('attachment');
       // Строгая проверка правила заказчика: чужие и непривязанные смены/задачи отсутствуют!
       expect(feedRes.text).not.toContain(`UID:event-${unassignedEvent.id}@hlopushka`);
       expect(feedRes.text).not.toContain(`UID:event-${headOnlyEvent.id}@hlopushka`);

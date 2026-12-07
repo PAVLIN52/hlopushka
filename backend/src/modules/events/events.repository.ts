@@ -137,7 +137,7 @@ export class EventsRepository
         studioId,
         ...(isHead ? {} : { members: { some: { userId } } }),
       },
-      select: { id: true, title: true },
+      select: { id: true, title: true, dueDate: true },
       orderBy: [{ title: 'asc' }, { id: 'asc' }],
     });
   }

@@ -9,7 +9,12 @@ import { CalendarExporter, ICalendarVEvent, IcsFeedExportStrategy } from '@/core
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
 
-import { CalendarRepository, ICalendarFeedEvent, ICalendarFeedTask } from './calendar.repository';
+import {
+  CalendarRepository,
+  ICalendarFeedEvent,
+  ICalendarFeedProjectDue,
+  ICalendarFeedTask,
+} from './calendar.repository';
 
 const TOKEN_BYTE_LENGTH = 32;
 const ICS_EXTENSION = '.ics';
@@ -48,12 +53,13 @@ export class CalendarService {
     return this.buildSubscriptionDto(rotatedToken);
   }
 
-  /** Формирует DTO ссылок `feedUrl` и `webcalUrl` по токену подписки. */
+  /** Формирует DTO ссылок `feedUrl`, `webcalUrl` и `googleCalendarUrl` по токену подписки. */
   public buildSubscriptionDto(token: string): CalendarSubscriptionDto {
     const baseUrl = this.config.publicApiUrl.replace(/\/+$/, '');
     const feedUrl = `${baseUrl}/calendar/${token}${ICS_EXTENSION}`;
     const webcalUrl = feedUrl.replace(/^https?:\/\//i, 'webcal://');
-    return { feedUrl, webcalUrl };
+    const googleCalendarUrl = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(webcalUrl)}`;
+    return { feedUrl, webcalUrl, googleCalendarUrl };
   }
 
   /**
@@ -75,10 +81,11 @@ export class CalendarService {
       throw new NotFoundException('Календарь не найден', token, ErrorCodes.CALENDAR_TOKEN_INVALID);
     }
 
-    const { events, tasks } = await this.repository.findFeedDataForUser(user.id);
+    const { events, tasks, projectDueDates = [] } = await this.repository.findFeedDataForUser(user.id);
     const vEvents: ICalendarVEvent[] = [
       ...events.map((event) => this.mapEventToVEvent(event)),
       ...tasks.map((task) => this.mapTaskToVEvent(task)),
+      ...projectDueDates.map((project) => this.mapProjectDueToVEvent(project)),
     ];
 
     return this.exporter.build({
@@ -120,6 +127,19 @@ export class CalendarService {
       endAt: new Date(task.deadline.getTime() + TASK_DEADLINE_DURATION_MS),
       allDay: false,
       sequence: task.version,
+      status: 'CONFIRMED',
+    };
+  }
+
+  private mapProjectDueToVEvent(project: ICalendarFeedProjectDue): ICalendarVEvent {
+    return {
+      uid: `project-due-${project.id}@hlopushka`,
+      summary: `[Сдача проекта] ${project.title}`,
+      description: `Дата сдачи проекта «${project.title}»`,
+      startAt: project.dueDate,
+      endAt: project.dueDate,
+      allDay: true,
+      sequence: 0,
       status: 'CONFIRMED',
     };
   }

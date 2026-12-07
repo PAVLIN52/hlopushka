@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 
 import {
+  CalendarProjectDueDateDto,
   CalendarTaskDeadlineDto,
   ProjectEventDto,
   RsvpStatus,
@@ -284,10 +285,29 @@ export class EventsService {
       assignee: task.assignee,
     }));
 
+    const targetSet = new Set(targetProjectIds);
+    const projectDueDates: CalendarProjectDueDateDto[] = accessibleProjects
+      .filter((project): project is typeof project & { dueDate: Date } => {
+        if (!targetSet.has(project.id) || !project.dueDate) return false;
+        if (range?.from && project.dueDate.getTime() < range.from.getTime()) return false;
+        if (range?.to && project.dueDate.getTime() > range.to.getTime()) return false;
+        return true;
+      })
+      .map((project) => ({
+        projectId: project.id,
+        projectTitle: project.title,
+        dueDate: project.dueDate.toISOString().slice(0, 10),
+      }));
+
     return {
-      projects: accessibleProjects.map((project) => ({ id: project.id, title: project.title })),
+      projects: accessibleProjects.map((project) => ({
+        id: project.id,
+        title: project.title,
+        dueDate: project.dueDate ? project.dueDate.toISOString().slice(0, 10) : null,
+      })),
       events: sortedEvents,
       deadlines,
+      projectDueDates,
     };
   }
 

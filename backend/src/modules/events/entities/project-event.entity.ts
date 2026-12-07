@@ -53,6 +53,7 @@ export interface DateRangeFilter {
 export interface StudioProjectSummary {
   readonly id: string;
   readonly title: string;
+  readonly dueDate: Date | null;
 }
 
 /** Запись дедлайна задачи для построения сводного календаря студии. */
