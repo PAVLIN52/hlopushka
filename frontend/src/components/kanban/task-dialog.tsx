@@ -134,7 +134,10 @@ export function TaskDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+      <DialogContent
+        data-testid={isReadOnly ? 'task-dialog-readonly' : 'task-dialog-editor'}
+        className="max-h-[90vh] overflow-y-auto sm:max-w-lg"
+      >
         {open && isReadOnly && task && (
           <TaskReadOnlyContent task={task} />
         )}

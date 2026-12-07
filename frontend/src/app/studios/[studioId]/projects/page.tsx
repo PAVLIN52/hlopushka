@@ -5,14 +5,13 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect } from 'react';
 
-import { StudioRole } from '@hlopushka/shared';
-
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { buttonVariants } from '@/components/ui/button';
 
 import { CreateProjectDialog } from '@/components/projects/create-project-dialog';
 import { ProjectList } from '@/components/projects/project-list';
+import { usePermissions } from '@/features/projects/use-permissions';
 import { useProjects } from '@/features/projects/use-projects';
 import { useStudio } from '@/features/studios/use-studios';
 import { ApiRequestError } from '@/lib/api-client';
@@ -23,6 +22,7 @@ export default function StudioProjectsPage() {
   const studioId = typeof params.studioId === 'string' ? params.studioId : '';
 
   const studioQuery = useStudio(studioId);
+  const { isHead, canManage } = usePermissions(studioQuery.data?.myRole);
   const projectsQuery = useProjects(studioQuery.data ? studioId : undefined);
 
   useEffect(() => {
@@ -76,7 +76,6 @@ export default function StudioProjectsPage() {
   }
 
   const studio = studioQuery.data;
-  const isHead = studio.myRole === StudioRole.HEAD;
 
   return (
     <div className="space-y-6">
@@ -94,7 +93,7 @@ export default function StudioProjectsPage() {
               : 'Проекты студии, к которым вы подключены'}
           </p>
         </div>
-        {isHead && <CreateProjectDialog studioId={studio.id} />}
+        {canManage && <CreateProjectDialog studioId={studio.id} />}
       </div>
 
       <nav aria-label="Разделы студии" className="flex items-center gap-1 border-b">
@@ -131,7 +130,7 @@ export default function StudioProjectsPage() {
           </AlertDescription>
         </Alert>
       ) : (
-        <ProjectList studioId={studio.id} projects={projectsQuery.data} isHead={isHead} />
+        <ProjectList studioId={studio.id} projects={projectsQuery.data} isHead={canManage} />
       )}
     </div>
   );

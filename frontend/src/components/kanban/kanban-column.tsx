@@ -59,6 +59,7 @@ export function KanbanColumn({
             type="button"
             variant="ghost"
             size="icon-xs"
+            data-testid={`create-task-column-${stage}`}
             aria-label={`Добавить задачу в «${stageLabel}»`}
             onClick={() => onCreateTask(stage)}
           >
