@@ -1,4 +1,11 @@
-import type { BoardDto, CreateTaskDto, TaskDto, UpdateTaskDto } from '@hlopushka/shared';
+import type {
+  BoardDto,
+  BoardHistoryDto,
+  CreateTaskDto,
+  Stage,
+  TaskDto,
+  UpdateTaskDto,
+} from '@hlopushka/shared';
 
 import { api } from '@/lib/api-client';
 
@@ -11,6 +18,20 @@ export interface TaskWriteResponse {
   warnings: TaskWarning[];
 }
 
+/** Тело запроса на перемещение задачи между этапами или внутри колонки. */
+export interface MoveTaskDto {
+  expectedVersion: number;
+  toStage: Stage;
+  beforeId?: string;
+  afterId?: string;
+}
+
+/** Ответ API при перемещении задачи. */
+export interface TaskMoveResponse {
+  task: TaskDto;
+  history: BoardHistoryDto;
+}
+
 /** Запросы канбан-доски и задач проекта (contracts/rest-api.md → Board, Tasks). */
 export const boardApi = {
   getBoard: (projectId: string) => api.get<BoardDto>(`/projects/${projectId}/board`),
@@ -20,4 +41,6 @@ export const boardApi = {
     api.patch<TaskWriteResponse>(`/projects/${projectId}/tasks/${taskId}`, dto),
   deleteTask: (projectId: string, taskId: string) =>
     api.delete<void>(`/projects/${projectId}/tasks/${taskId}`),
+  moveTask: (projectId: string, taskId: string, dto: MoveTaskDto) =>
+    api.post<TaskMoveResponse>(`/projects/${projectId}/tasks/${taskId}/move`, dto),
 };

@@ -1,6 +1,9 @@
 'use client';
 
+import { useSortable } from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { CalendarClock, User } from 'lucide-react';
+import type { ButtonHTMLAttributes, CSSProperties, Ref } from 'react';
 
 import { Priority, TaskType, type TaskDto } from '@hlopushka/shared';
 
@@ -56,20 +59,40 @@ function formatDeadline(iso: string): string {
 export interface TaskCardProps {
   task: TaskDto;
   onSelect: (task: TaskDto) => void;
+  canDrag?: boolean;
+  isOverlay?: boolean;
 }
 
-/** Карточка задачи: отображает название, тип, приоритет, исполнителя, срок и просрочку. */
-export function TaskCard({ task, onSelect }: TaskCardProps) {
+interface TaskCardViewProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onSelect'> {
+  ref?: Ref<HTMLButtonElement>;
+  task: TaskDto;
+  onSelect: (task: TaskDto) => void;
+  isOverlay?: boolean;
+}
+
+function TaskCardView({
+  ref,
+  task,
+  onSelect,
+  isOverlay = false,
+  className,
+  ...rest
+}: TaskCardViewProps) {
   const priorityStyle = PRIORITY_BADGE_STYLES[task.priority];
 
   return (
     <button
+      ref={ref}
       type="button"
+      data-testid={isOverlay ? `task-card-overlay-${task.id}` : `task-card-${task.id}`}
+      data-stage={task.stage}
       onClick={() => onSelect(task)}
       className={cn(
         'group w-full cursor-pointer rounded-xl border bg-card p-3 text-left text-card-foreground shadow-xs transition-all hover:border-foreground/25 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         task.isOverdue && 'border-destructive ring-1 ring-destructive/40 hover:border-destructive',
+        className,
       )}
+      {...rest}
     >
       <span className="flex flex-wrap items-center gap-1.5">
         <Badge variant="outline">{TASK_TYPE_LABELS[task.type]}</Badge>
@@ -103,4 +126,61 @@ export function TaskCard({ task, onSelect }: TaskCardProps) {
       </span>
     </button>
   );
+}
+
+function SortableTaskCard({
+  task,
+  onSelect,
+  canDrag,
+}: {
+  task: TaskDto;
+  onSelect: (task: TaskDto) => void;
+  canDrag: boolean;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: task.id,
+    disabled: !canDrag,
+    data: { type: 'task', task },
+  });
+
+  const style: CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+
+  return (
+    <TaskCardView
+      ref={setNodeRef}
+      task={task}
+      onSelect={onSelect}
+      style={style}
+      className={cn(
+        canDrag && 'touch-none cursor-grab active:cursor-grabbing',
+        isDragging && 'opacity-40',
+      )}
+      {...(canDrag ? attributes : {})}
+      {...(canDrag ? listeners : {})}
+    />
+  );
+}
+
+/** Карточка задачи: отображает название, тип, приоритет, исполнителя, срок, просрочку и поддерживает drag-and-drop. */
+export function TaskCard({
+  task,
+  onSelect,
+  canDrag = true,
+  isOverlay = false,
+}: TaskCardProps) {
+  if (isOverlay) {
+    return (
+      <TaskCardView
+        task={task}
+        onSelect={onSelect}
+        isOverlay
+        className="cursor-grabbing shadow-lg ring-2 ring-primary/30"
+      />
+    );
+  }
+
+  return <SortableTaskCard task={task} onSelect={onSelect} canDrag={canDrag} />;
 }
