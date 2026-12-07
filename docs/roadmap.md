@@ -165,3 +165,5 @@ flowchart LR
    - Санитизация HTML из входящих писем перед отображением в интерфейсе (защита от XSS через клиентские письма).
    - Отзыв доступа к папке/файлам на Google Диске при удалении сотрудника из студии или проекта.
    - Лимиты на загрузку и гарантированное удаление временных файлов после стриминга в облако.
+5. **Многофазный security-аудит перед продом (`cloudflare/security-audit-skill`):**
+   - Прогнать кодовую базу через `cloudflare/security-audit-skill` (`npx skills add https://github.com/cloudflare/security-audit-skill --skill security-audit`) перед выкладкой в интернет и повторно после инкрементов `002–005` (фокус: auth и изоляция студий, WebSocket/вебхуки, OAuth-токены Google Drive/почты, prompt injection в `AI-AND-LLM` и лимиты `RESOURCE-EXHAUSTION`).
