@@ -286,8 +286,8 @@ SC-004).
 
 ### Implementation for User Story 6
 
-- [ ] T092 [P] [US6] Хук `usePermissions(myRole)` по матрице FR-011 (`canManageTasks`, `canMoveTasks`, `canManage`) в `frontend/src/features/projects/use-permissions.ts`
-- [ ] T093 [US6] Режим участника: без прав руководителя скрыть кнопки создания, редактирования и удаления задач и управления участниками, карточка открывается в режиме просмотра; перетаскивание и undo/redo остаются в `frontend/src/components/kanban/kanban-board.tsx`, `task-card.tsx`, `task-dialog.tsx`, `board-toolbar.tsx`
+- [X] T092 [P] [US6] Хук `usePermissions(myRole)` по матрице FR-011 (`canManageTasks`, `canMoveTasks`, `canManage`) в `frontend/src/features/projects/use-permissions.ts`
+- [X] T093 [US6] Режим участника: без прав руководителя скрыть кнопки создания, редактирования и удаления задач и управления участниками, карточка открывается в режиме просмотра; перетаскивание и undo/redo остаются в `frontend/src/components/kanban/kanban-board.tsx`, `task-card.tsx`, `task-dialog.tsx`, `board-toolbar.tsx`
 - [ ] T094 [US6] e2e-тест бэкенда: для участника без прав руководителя tasks POST/PATCH/DELETE, эндпоинты состава студии и участников проекта отвечают `403 ROLE_FORBIDDEN`, данные в БД не меняются, а move, undo и redo проходят в `backend/test/member-permissions.e2e-spec.ts`
 
 **Checkpoint**: участник видит доску без кнопок управления задачами и двигает карточки;
