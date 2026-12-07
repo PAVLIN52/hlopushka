@@ -1,5 +1,5 @@
 import { LinkedList, ListNode } from '@/core/collections';
-import { ErrorCodes, ValidationException } from '@/core/exceptions';
+import { CustomException, ErrorCodes, ValidationException } from '@/core/exceptions';
 
 import type { ICommand } from './command.interface';
 
@@ -78,9 +78,11 @@ export class CommandHistory<T = unknown> {
       this.propagateVersionChange(node.value);
       return result;
     } catch (error) {
-      const prev = node.prev;
-      this.commands.remove(node);
-      this.cursor = prev;
+      if (error instanceof CustomException) {
+        const prev = node.prev;
+        this.commands.remove(node);
+        this.cursor = prev;
+      }
       throw error;
     }
   }
@@ -98,7 +100,9 @@ export class CommandHistory<T = unknown> {
       this.propagateVersionChange(node.value);
       return result;
     } catch (error) {
-      this.commands.remove(node);
+      if (error instanceof CustomException) {
+        this.commands.remove(node);
+      }
       throw error;
     }
   }

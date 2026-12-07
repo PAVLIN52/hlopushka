@@ -10,6 +10,7 @@ import { ListNode } from './list-node';
  * Используется в `CommandHistory` для хранения истории команд undo/redo.
  */
 export class LinkedList<T> implements Iterable<T> {
+  private readonly ownedNodes = new WeakSet<ListNode<T>>();
   private head: ListNode<T> | null = null;
   private tail: ListNode<T> | null = null;
   private length = 0;
@@ -45,6 +46,7 @@ export class LinkedList<T> implements Iterable<T> {
       this.head = node;
       this.tail = node;
     }
+    this.ownedNodes.add(node);
     this.length += 1;
     return node;
   }
@@ -64,12 +66,21 @@ export class LinkedList<T> implements Iterable<T> {
 
   /** Удаляет конкретный узел этого списка. */
   public remove(node: ListNode<T>): void {
+    if (
+      this.length === 0 ||
+      !this.ownedNodes.has(node) ||
+      (!node.prev && this.head !== node) ||
+      (!node.next && this.tail !== node)
+    ) {
+      return;
+    }
     if (node.prev) node.prev.next = node.next;
     else this.head = node.next;
     if (node.next) node.next.prev = node.prev;
     else this.tail = node.prev;
     node.prev = null;
     node.next = null;
+    this.ownedNodes.delete(node);
     this.length -= 1;
   }
 
@@ -79,12 +90,16 @@ export class LinkedList<T> implements Iterable<T> {
    * @returns сколько элементов удалено
    */
   public removeAfter(node: ListNode<T> | null): number {
+    if (node !== null && !this.ownedNodes.has(node)) {
+      return 0;
+    }
     let removed = 0;
     let current = node ? node.next : this.head;
     while (current) {
       const next = current.next;
       current.prev = null;
       current.next = null;
+      this.ownedNodes.delete(current);
       current = next;
       removed += 1;
     }

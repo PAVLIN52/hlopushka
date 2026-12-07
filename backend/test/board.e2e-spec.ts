@@ -296,6 +296,45 @@ describe('Доска, переходы 6×6, конфликты версий и 
       expect(persisted.version).toBe(task.version + 1);
       expect(persisted.title).toBe((winner?.body.task as TaskDto).title);
     });
+
+    it('undo в колонку с занятым рангом избегает коллизии и позволяет вставить задачу между ними (200 OK)', async () => {
+      const t1 = await createTask(head, projectId, { title: 'T1', stage: Stage.EDITING });
+      expect(t1.rank).toBe('a0');
+
+      await head.agent
+        .post(`/api/projects/${projectId}/tasks/${t1.id}/move`)
+        .send({ expectedVersion: t1.version, toStage: Stage.SHOOTING })
+        .expect(200);
+
+      const t2 = await createTask(head, projectId, { title: 'T2', stage: Stage.EDITING });
+      expect(t2.rank).toBe('a0');
+
+      const undoneT1 = await head.agent
+        .post(`/api/projects/${projectId}/board/undo`)
+        .expect(200);
+      const restoredT1 = undoneT1.body.task as TaskDto;
+      expect(restoredT1.id).toBe(t1.id);
+      expect(restoredT1.stage).toBe(Stage.EDITING);
+      expect(restoredT1.rank).not.toBe(t2.rank);
+
+      const t3 = await createTask(head, projectId, { title: 'T3', stage: Stage.PREPRODUCTION });
+      const [first, second] = restoredT1.rank < t2.rank ? [restoredT1, t2] : [t2, restoredT1];
+
+      const movedT3 = await head.agent
+        .post(`/api/projects/${projectId}/tasks/${t3.id}/move`)
+        .send({
+          expectedVersion: t3.version,
+          toStage: Stage.EDITING,
+          afterId: first.id,
+          beforeId: second.id,
+        })
+        .expect(200);
+
+      const persistedT3 = movedT3.body.task as TaskDto;
+      const ranks = [first.rank, persistedT3.rank, second.rank];
+      expect(new Set(ranks).size).toBe(3);
+      expect(first.rank < persistedT3.rank && persistedT3.rank < second.rank).toBe(true);
+    });
   });
 
   describe('Посторонний пользователь вне студии (T095)', () => {

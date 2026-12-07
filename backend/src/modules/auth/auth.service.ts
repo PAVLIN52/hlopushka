@@ -88,16 +88,27 @@ export class AuthService {
    */
   public async refresh(refreshToken: string | undefined): Promise<AuthResult> {
     const payload = await this.verifyRefresh(refreshToken);
+    const now = new Date();
     const session = await this.sessions.findById(payload.sid);
     if (!session || session.userId !== payload.sub) throw this.unauthorized();
 
-    if (!session.isActive() || !this.sameHash(session.tokenHash, this.hashToken(refreshToken as string))) {
-      // Отозванный токен предъявлен повторно — вероятно, он украден.
-      if (session.revokedAt) await this.sessions.revokeAllForUser(session.userId);
+    if (!this.sameHash(session.tokenHash, this.hashToken(refreshToken as string))) {
+      // Несовпадение хеша при отозванном токене — вероятно, кража.
+      if (session.revokedAt !== null) await this.sessions.revokeAllForUser(session.userId);
       throw this.unauthorized();
     }
 
-    await this.sessions.update(session.id, { revokedAt: new Date() });
+    const consumed = await this.sessions.consumeActive(payload.sid, now);
+    if (!consumed) {
+      // Отозванный токен предъявлен повторно — вероятно, он украден.
+      const latest =
+        session.revokedAt !== null ? session : await this.sessions.findById(payload.sid);
+      if (latest && latest.revokedAt !== null) {
+        await this.sessions.revokeAllForUser(latest.userId);
+      }
+      throw this.unauthorized();
+    }
+
     const user = await this.usersService.getById(session.userId).catch(() => {
       throw this.unauthorized();
     });

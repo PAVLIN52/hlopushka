@@ -211,6 +211,58 @@ describe('CommandHistory', () => {
     expect(history.canRedo()).toBe(false);
   });
 
+  it('сохраняет команду и курсор при инфраструктурной ошибке (не CustomException) в undo и redo', async () => {
+    const state: CounterState = { value: 0 };
+    const history = new CommandHistory<number>();
+    let failUndoOnce = true;
+    let failRedoOnce = true;
+    let executed = false;
+
+    const flakyCommand: ICommand<number> = {
+      execute(): Promise<number> {
+        if (executed && failRedoOnce) {
+          failRedoOnce = false;
+          return Promise.reject(new Error('DB down on redo'));
+        }
+        executed = true;
+        state.value += 5;
+        return Promise.resolve(state.value);
+      },
+      undo(): Promise<number> {
+        if (failUndoOnce) {
+          failUndoOnce = false;
+          return Promise.reject(new Error('DB down on undo'));
+        }
+        state.value -= 5;
+        return Promise.resolve(state.value);
+      },
+    };
+
+    await history.execute(flakyCommand);
+    expect(history.size).toBe(1);
+    expect(history.state()).toEqual({ canUndo: true, canRedo: false });
+
+    await expect(history.undo()).rejects.toThrow('DB down on undo');
+    expect(history.size).toBe(1);
+    expect(history.state()).toEqual({ canUndo: true, canRedo: false });
+
+    // Повторная попытка undo после восстановления инфраструктуры проходит успешно.
+    await expect(history.undo()).resolves.toBe(0);
+    expect(state.value).toBe(0);
+    expect(history.size).toBe(1);
+    expect(history.state()).toEqual({ canUndo: false, canRedo: true });
+
+    await expect(history.redo()).rejects.toThrow('DB down on redo');
+    expect(history.size).toBe(1);
+    expect(history.state()).toEqual({ canUndo: false, canRedo: true });
+
+    // Повторная попытка redo также сохранена и выполняется корректно.
+    await expect(history.redo()).resolves.toBe(5);
+    expect(state.value).toBe(5);
+    expect(history.size).toBe(1);
+    expect(history.state()).toEqual({ canUndo: true, canRedo: false });
+  });
+
   it('SC-006: 10 команд → 10 undo возвращают исходное состояние, 10 redo — конечное', async () => {
     const state: CounterState = { value: 100 };
     const history = new CommandHistory<number>();

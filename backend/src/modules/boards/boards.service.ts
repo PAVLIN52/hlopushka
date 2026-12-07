@@ -27,6 +27,7 @@ interface IHistoryEntry {
 @Injectable()
 export class BoardsService implements OnModuleDestroy {
   private readonly histories = new Map<string, IHistoryEntry>();
+  private readonly historyOperations = new Map<string, Promise<void>>();
   private cleanupTimer: ReturnType<typeof setInterval> | null;
 
   constructor(
@@ -52,55 +53,65 @@ export class BoardsService implements OnModuleDestroy {
   }
 
   /** Перемещает задачу через `MoveTaskCommand` и сохраняет действие в истории пользователя. */
-  public async moveTask(
+  public moveTask(
     projectId: string,
     taskId: string,
     actorId: string,
     dto: IMoveTaskInput,
   ): Promise<ITaskMoveResult> {
-    const now = Date.now();
     const key = this.historyKey(actorId, projectId);
-    let entry = this.getActiveEntry(actorId, projectId, now);
-    if (!entry) {
-      entry = { history: new CommandHistory<TaskDto>(), lastActivityAt: now };
-      this.histories.set(key, entry);
-    }
-    entry.lastActivityAt = now;
+    return this.inHistoryOrder(key, async () => {
+      const now = Date.now();
+      const existing = this.getActiveEntry(actorId, projectId, now);
+      const entry = existing ?? { history: new CommandHistory<TaskDto>(), lastActivityAt: now };
+      entry.lastActivityAt = now;
 
-    const command = new MoveTaskCommand(this.tasksService, {
-      projectId,
-      taskId,
-      actorId,
-      expectedVersion: dto.expectedVersion,
-      toStage: dto.toStage,
-      beforeId: dto.beforeId,
-      afterId: dto.afterId,
+      const command = new MoveTaskCommand(this.tasksService, {
+        projectId,
+        taskId,
+        actorId,
+        expectedVersion: dto.expectedVersion,
+        toStage: dto.toStage,
+        beforeId: dto.beforeId,
+        afterId: dto.afterId,
+      });
+      const task = await entry.history.execute(command);
+      entry.lastActivityAt = Date.now();
+      if (!existing) {
+        this.histories.set(key, entry);
+      }
+      return { task, history: entry.history.state() };
     });
-    const task = await entry.history.execute(command);
-    entry.lastActivityAt = Date.now();
-    return { task, history: entry.history.state() };
   }
 
   /** Отменяет последнее перемещение пользователя в рамках проекта. */
-  public async undo(projectId: string, userId: string): Promise<ITaskMoveResult> {
-    const entry = this.getActiveEntry(userId, projectId);
-    if (!entry) {
-      throw new ValidationException('Нет действий для отмены', null, ErrorCodes.NOTHING_TO_UNDO);
-    }
-    entry.lastActivityAt = Date.now();
-    const task = await entry.history.undo();
-    return { task, history: entry.history.state() };
+  public undo(projectId: string, userId: string): Promise<ITaskMoveResult> {
+    const key = this.historyKey(userId, projectId);
+    return this.inHistoryOrder(key, async () => {
+      const entry = this.getActiveEntry(userId, projectId);
+      if (!entry) {
+        throw new ValidationException('Нет действий для отмены', null, ErrorCodes.NOTHING_TO_UNDO);
+      }
+      entry.lastActivityAt = Date.now();
+      const task = await entry.history.undo();
+      entry.lastActivityAt = Date.now();
+      return { task, history: entry.history.state() };
+    });
   }
 
   /** Повторяет последнюю отменённую команду пользователя в рамках проекта. */
-  public async redo(projectId: string, userId: string): Promise<ITaskMoveResult> {
-    const entry = this.getActiveEntry(userId, projectId);
-    if (!entry) {
-      throw new ValidationException('Нет действий для повтора', null, ErrorCodes.NOTHING_TO_REDO);
-    }
-    entry.lastActivityAt = Date.now();
-    const task = await entry.history.redo();
-    return { task, history: entry.history.state() };
+  public redo(projectId: string, userId: string): Promise<ITaskMoveResult> {
+    const key = this.historyKey(userId, projectId);
+    return this.inHistoryOrder(key, async () => {
+      const entry = this.getActiveEntry(userId, projectId);
+      if (!entry) {
+        throw new ValidationException('Нет действий для повтора', null, ErrorCodes.NOTHING_TO_REDO);
+      }
+      entry.lastActivityAt = Date.now();
+      const task = await entry.history.redo();
+      entry.lastActivityAt = Date.now();
+      return { task, history: entry.history.state() };
+    });
   }
 
   /** Возвращает доступность отмены и повтора для пары пользователь + проект. */
@@ -144,5 +155,23 @@ export class BoardsService implements OnModuleDestroy {
       return null;
     }
     return entry;
+  }
+
+  // Операции с историей одного пользователя в проекте выполняются строго последовательно.
+  private async inHistoryOrder<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    const result = (this.historyOperations.get(key) ?? Promise.resolve()).then(operation);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.historyOperations.set(key, tail);
+
+    try {
+      return await result;
+    } finally {
+      if (this.historyOperations.get(key) === tail) {
+        this.historyOperations.delete(key);
+      }
+    }
   }
 }
