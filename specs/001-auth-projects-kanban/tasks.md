@@ -288,7 +288,7 @@ SC-004).
 
 - [X] T092 [P] [US6] Хук `usePermissions(myRole)` по матрице FR-011 (`canManageTasks`, `canMoveTasks`, `canManage`) в `frontend/src/features/projects/use-permissions.ts`
 - [X] T093 [US6] Режим участника: без прав руководителя скрыть кнопки создания, редактирования и удаления задач и управления участниками, карточка открывается в режиме просмотра; перетаскивание и undo/redo остаются в `frontend/src/components/kanban/kanban-board.tsx`, `task-card.tsx`, `task-dialog.tsx`, `board-toolbar.tsx`
-- [ ] T094 [US6] e2e-тест бэкенда: для участника без прав руководителя tasks POST/PATCH/DELETE, эндпоинты состава студии и участников проекта отвечают `403 ROLE_FORBIDDEN`, данные в БД не меняются, а move, undo и redo проходят в `backend/test/member-permissions.e2e-spec.ts`
+- [X] T094 [US6] e2e-тест бэкенда: для участника без прав руководителя tasks POST/PATCH/DELETE, эндпоинты состава студии и участников проекта отвечают `403 ROLE_FORBIDDEN`, данные в БД не меняются, а move, undo и redo проходят в `backend/test/member-permissions.e2e-spec.ts`
 
 **Checkpoint**: участник видит доску без кнопок управления задачами и двигает карточки;
 запросы руководителя в обход интерфейса от него возвращают 403.
@@ -299,13 +299,13 @@ SC-004).
 
 **Purpose**: интеграционные проверки, отчётные материалы, финальная сверка.
 
-- [ ] T095 [P] e2e-тесты бэкенда для auth, studios, projects и members (регистрация, `AUTH_EMAIL_TAKEN`, `LAST_HEAD`, `USER_NOT_FOUND`, `NOT_STUDIO_MEMBER`, доступ постороннего) в `backend/test/auth.e2e-spec.ts`, `backend/test/projects.e2e-spec.ts`
-- [ ] T096 [P] e2e-тест бэкенда: матрица переходов через API, конфликт версий, undo после чужого изменения в `backend/test/board.e2e-spec.ts`
+- [X] T095 [P] e2e-тесты бэкенда для auth, studios, projects и members (регистрация, `AUTH_EMAIL_TAKEN`, `LAST_HEAD`, `USER_NOT_FOUND`, `NOT_STUDIO_MEMBER`, доступ постороннего) в `backend/test/auth.e2e-spec.ts`, `backend/test/projects.e2e-spec.ts`
+- [X] T096 [P] e2e-тест бэкенда: матрица переходов через API, конфликт версий, undo после чужого изменения в `backend/test/board.e2e-spec.ts`
 - [X] T097 [P] Seed-данные (Аня, Боря, Вика, проект «Клип», 10 задач в разных этапах; под студии — T104) для демонстрации; флаг `--big` дополнительно создаёт проект с 200 задачами для замера SC-003 в `backend/prisma/seed.ts`
 - [ ] T098 [P] Playwright: сценарии 7 (синхронизация в двух контекстах, < 2 с), 8, 10 и 12 из quickstart.md с сохранением скриншотов в `docs/screenshots/001/` в `frontend/e2e/board.spec.ts` и `frontend/playwright.config.ts`
 - [ ] T099 [P] Перенести UML из `data-model.md` §2 и диаграмму последовательности из plan.md в отдельные файлы для отчёта в `docs/uml/core-classes.md` и `docs/sequence/move-task.md`
 - [ ] T100 [P] Замеры: SC-003 — доска с 200 задачами (seed `--big`) открывается меньше чем за 2 с; SC-002 — 20 перемещений подряд, p95 подтверждения сервера меньше 1 с (замер в Playwright по времени ответа `/move`); результаты в `docs/report/001-performance.md`
-- [ ] T101 Проверить, что во всех публичных классах `backend/src/core/**` есть JSDoc на русском и комментарий с названием паттерна, а в ядре нет `any`. Правило ESLint `no-restricted-imports` для `backend/src/core/**` запрещает `@nestjs/*`, `@prisma/*`, `socket.io` и `@/modules/*`, `@/infrastructure/*` в `eslint.config.mjs`
+- [X] T101 Проверить, что во всех публичных классах `backend/src/core/**` есть JSDoc на русском и комментарий с названием паттерна, а в ядре нет `any`. Правило ESLint `no-restricted-imports` для `backend/src/core/**` запрещает `@nestjs/*`, `@prisma/*`, `socket.io` и `@/modules/*`, `@/infrastructure/*` в `eslint.config.mjs`
 - [ ] T102 Пройти все 16 сценариев quickstart.md вручную и отметить результат в `docs/report/001-quickstart-results.md`
 
 ---
