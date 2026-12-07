@@ -1,5 +1,5 @@
 /**
- * Коды ошибок инкремента 001 (data-model.md §2.1).
+ * Коды ошибок приложения (data-model.md §2.1, инкременты 001 и 002).
  * Код передаётся в `CustomException.code` и в поле `code` ответа API.
  */
 export const ErrorCodes = {
@@ -23,6 +23,9 @@ export const ErrorCodes = {
   ASSIGNEE_NOT_MEMBER: 'ASSIGNEE_NOT_MEMBER',
   STAGE_TRANSITION_FORBIDDEN: 'STAGE_TRANSITION_FORBIDDEN',
   TASK_VERSION_CONFLICT: 'TASK_VERSION_CONFLICT',
+  EVENT_NOT_FOUND: 'EVENT_NOT_FOUND',
+  EVENT_TIME_INVALID: 'EVENT_TIME_INVALID',
+  CALENDAR_TOKEN_INVALID: 'CALENDAR_TOKEN_INVALID',
   NOTHING_TO_UNDO: 'NOTHING_TO_UNDO',
   NOTHING_TO_REDO: 'NOTHING_TO_REDO',
   ITERATOR_EMPTY: 'ITERATOR_EMPTY',
