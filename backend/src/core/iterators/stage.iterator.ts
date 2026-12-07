@@ -6,7 +6,7 @@ import { IIterator } from './iterator.interface';
 /** Направление обхода этапов производства. */
 export type StageDirection = 'forward' | 'backward';
 
-/** Итератор этапов производства, включая указанный начальный этап. */
+/** Паттерн Iterator. Итератор этапов производства, включая указанный начальный этап. */
 export class StageIterator implements IIterator<Stage> {
   private readonly startIndex: number;
   private readonly step: number;

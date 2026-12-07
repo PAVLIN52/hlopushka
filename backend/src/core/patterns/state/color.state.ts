@@ -2,7 +2,7 @@ import { Stage } from '@hlopushka/shared';
 
 import { StageState } from './stage.state';
 
-/** Состояние этапа цветокоррекции. */
+/** Паттерн State. Состояние этапа цветокоррекции. */
 export class ColorState extends StageState {
   public readonly stage = Stage.COLOR;
 

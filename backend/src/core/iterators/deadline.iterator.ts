@@ -9,7 +9,10 @@ interface IDeadlineEntry {
   deadlineMs: number;
 }
 
-/** Итератор просроченных задач. Начинает с самой ранней даты, используя очередь с приоритетом. */
+/**
+ * Паттерн Iterator. Итератор просроченных задач.
+ * Начинает с самой ранней даты, используя очередь с приоритетом.
+ */
 export class DeadlineIterator implements IIterator<ITaskLike> {
   private readonly entries: IDeadlineEntry[];
   private queue: PriorityQueue<IDeadlineEntry>;
