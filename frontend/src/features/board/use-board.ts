@@ -9,12 +9,18 @@ import { boardApi } from './api';
 /** Ключ кеша канбан-доски проекта. */
 export const boardKey = (projectId: string) => ['projects', projectId, 'board'] as const;
 
+/** Настройки подписки на доску (резервный опрос при обрыве сокета — FR-022). */
+export interface UseBoardOptions {
+  refetchInterval?: number | false;
+}
+
 /** Канбан-доска проекта: колонки по этапам, список просроченных задач и состояние истории. */
-export function useBoard(projectId: string | undefined) {
+export function useBoard(projectId: string | undefined, options?: UseBoardOptions) {
   return useQuery<BoardDto>({
     queryKey: boardKey(projectId ?? ''),
     queryFn: () => boardApi.getBoard(projectId!),
     enabled: Boolean(projectId),
+    refetchInterval: options?.refetchInterval ?? false,
   });
 }
 

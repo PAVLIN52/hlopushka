@@ -1,6 +1,7 @@
 'use client';
 
 import { AlertTriangle, Plus } from 'lucide-react';
+import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useState } from 'react';
 
@@ -8,21 +9,28 @@ import { StudioRole, type Stage, type TaskDto } from '@hlopushka/shared';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 
+import { ConnectionBanner } from '@/components/kanban/connection-banner';
 import { KanbanBoard } from '@/components/kanban/kanban-board';
 import { TaskDialog } from '@/components/kanban/task-dialog';
 import { useBoard } from '@/features/board/use-board';
+import { useBoardSocket } from '@/features/board/use-board-socket';
+import { useMoveTask } from '@/features/board/use-move-task';
 import { useProject } from '@/features/projects/use-projects';
 import { ApiRequestError } from '@/lib/api-client';
 
-/** Страница канбан-доски проекта (T068). */
+/** Страница канбан-доски проекта (T068, T080–T084). */
 export default function ProjectBoardPage() {
   const params = useParams<{ id: string }>();
   const projectId = typeof params.id === 'string' ? params.id : '';
 
   const projectQuery = useProject(projectId);
-  const boardQuery = useBoard(projectQuery.data ? projectId : undefined);
+  const boardSocket = useBoardSocket(projectId, { enabled: Boolean(projectQuery.data) });
+  const boardQuery = useBoard(projectQuery.data && !boardSocket.accessRevoked ? projectId : undefined, {
+    refetchInterval: boardSocket.isOffline ? 60_000 : false,
+  });
+  const moveTask = useMoveTask(projectId);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [dialogMode, setDialogMode] = useState<'create' | 'edit'>('create');
@@ -30,6 +38,22 @@ export default function ProjectBoardPage() {
   const [initialStage, setInitialStage] = useState<Stage | undefined>(undefined);
 
   if (!projectQuery.data) return null;
+
+  if (boardSocket.accessRevoked) {
+    return (
+      <div className="mx-auto max-w-lg space-y-4">
+        <Alert variant="destructive" data-testid="access-revoked-alert">
+          <AlertTitle>Доступ к проекту закрыт</AlertTitle>
+          <AlertDescription>
+            {boardSocket.accessRevokedMessage ?? 'У вас больше нет доступа к этой доске.'}
+          </AlertDescription>
+        </Alert>
+        <Link href="/projects" className={buttonVariants({ variant: 'outline', size: 'sm' })}>
+          Вернуться к проектам
+        </Link>
+      </div>
+    );
+  }
 
   const project = projectQuery.data;
   const canManageTasks = project.myRole === StudioRole.HEAD;
@@ -52,6 +76,8 @@ export default function ProjectBoardPage() {
 
   return (
     <div className="space-y-4">
+      <ConnectionBanner visible={boardSocket.isOffline} />
+
       {(overdueCount > 0 || canManageTasks) && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -94,15 +120,17 @@ export default function ProjectBoardPage() {
         <KanbanBoard
           board={boardQuery.data}
           canManageTasks={canManageTasks}
+          canMoveTasks
           onCreateTask={canManageTasks ? handleOpenCreate : undefined}
           onSelectTask={handleSelectTask}
+          onMoveTask={(input) => moveTask.mutate(input)}
         />
       )}
 
       <TaskDialog
         projectId={project.id}
         projectDueDate={project.dueDate}
-        open={dialogOpen}
+        open={dialogOpen && !boardSocket.accessRevoked}
         onOpenChange={setDialogOpen}
         mode={dialogMode}
         task={selectedTask}
