@@ -2,7 +2,7 @@ import { Stage } from '@hlopushka/shared';
 
 import { StageState } from './stage.state';
 
-/** Состояние этапа работы со звуком. */
+/** Паттерн State. Состояние этапа работы со звуком. */
 export class SoundState extends StageState {
   public readonly stage = Stage.SOUND;
 

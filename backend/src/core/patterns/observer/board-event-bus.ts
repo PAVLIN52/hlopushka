@@ -5,7 +5,7 @@ import { AppLogger } from '../singleton';
 import { IObserver } from './observer.interface';
 import { ISubject } from './subject.interface';
 
-/** Доставляет события доски наблюдателям и изолирует сбои каждого из них. */
+/** Паттерн Observer. Доставляет события доски наблюдателям и изолирует сбои каждого из них. */
 export class BoardEventBus implements ISubject<BoardEvent> {
   private readonly observers = new Set<IObserver<BoardEvent>>();
   private readonly logger = AppLogger.getInstance();
