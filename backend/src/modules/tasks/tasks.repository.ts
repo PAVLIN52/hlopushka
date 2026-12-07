@@ -28,6 +28,19 @@ export interface IMoveTaskData extends ITaskPlacement {
   toStage: Stage;
 }
 
+export interface IMovedTaskRecord {
+  task: Task;
+  before: { stage: Stage; rank: string };
+  versionBefore: number;
+}
+
+export interface IRestoreTaskPlacementData {
+  projectId: string;
+  expectedVersion: number;
+  toStage: Stage;
+  rank: string;
+}
+
 export interface ICreateTaskData extends ITaskPlacement {
   projectId: string;
   authorId: string;
@@ -127,13 +140,48 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     data: IMoveTaskData,
     validateTransition: (from: Stage) => void,
   ): Promise<Task> {
+    const { task } = await this.moveWithSnapshot(id, data, validateTransition);
+    return task;
+  }
+
+  /** Проверяет переход, сохраняет новую позицию и возвращает снимок до перемещения. */
+  public async moveWithSnapshot(
+    id: string,
+    data: IMoveTaskData,
+    validateTransition: (from: Stage) => void,
+  ): Promise<IMovedTaskRecord> {
     const { projectId, expectedVersion, toStage, beforeId, afterId } = data;
+    const where = { id, projectId };
+    const { row, before, versionBefore } = await this.prisma.$transaction(async (tx) => {
+      await this.lockProjectPlacement(tx, projectId);
+      const current = await this.readAtVersion(tx, where, expectedVersion);
+      validateTransition(current.stage as Stage);
+      const rank = await this.calculateRank(tx, projectId, toStage, { beforeId, afterId }, id);
+      const updated = await this.writeAtVersion(tx, where, expectedVersion, {
+        stage: toStage,
+        rank,
+      });
+      return {
+        row: updated,
+        before: { stage: current.stage as Stage, rank: current.rank },
+        versionBefore: current.version,
+      };
+    });
+    return { task: this.toTask(row), before, versionBefore };
+  }
+
+  /** Восстанавливает этап и позицию карточки без повтора при конфликте версий. */
+  public async restoreWithVersion(
+    id: string,
+    data: IRestoreTaskPlacementData,
+    validateTransition: (from: Stage) => void,
+  ): Promise<Task> {
+    const { projectId, expectedVersion, toStage, rank } = data;
     const where = { id, projectId };
     const row = await this.prisma.$transaction(async (tx) => {
       await this.lockProjectPlacement(tx, projectId);
       const current = await this.readAtVersion(tx, where, expectedVersion);
       validateTransition(current.stage as Stage);
-      const rank = await this.calculateRank(tx, projectId, toStage, { beforeId, afterId }, id);
       return this.writeAtVersion(tx, where, expectedVersion, { stage: toStage, rank });
     });
     return this.toTask(row);
@@ -169,7 +217,10 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     tx: Prisma.TransactionClient,
     where: { id: string; projectId: string },
   ) {
-    const current = await tx.task.findUnique({ where, select: { stage: true, version: true } });
+    const current = await tx.task.findUnique({
+      where,
+      select: { stage: true, rank: true, version: true },
+    });
     if (!current) throw this.notFound(where.id);
     return current;
   }

@@ -13,6 +13,6 @@ import { TasksService } from './tasks.service';
   imports: [ProjectsModule],
   controllers: [TasksController],
   providers: [TaskCreatorRegistry, TasksRepository, TasksService],
-  exports: [TasksRepository],
+  exports: [TasksRepository, TasksService],
 })
 export class TasksModule {}
