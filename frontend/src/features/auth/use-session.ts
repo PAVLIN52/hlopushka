@@ -64,6 +64,11 @@ export function useLogout() {
   return useMutation({
     mutationFn: () => authApi.logout(),
     onSettled: () => {
+      try {
+        window.sessionStorage.removeItem('hlopushka:lastStudioId');
+      } catch {
+        // Хранилище может быть недоступно в приватном режиме — игнорируем.
+      }
       queryClient.clear();
       router.replace('/login');
     },

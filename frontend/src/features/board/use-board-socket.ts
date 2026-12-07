@@ -13,11 +13,11 @@ import {
   type TaskDto,
 } from '@hlopushka/shared';
 
-import { useSession } from '@/features/auth/use-session';
+import { SESSION_KEY, useSession } from '@/features/auth/use-session';
 import { projectMembersKey } from '@/features/projects/use-project-members';
 import { projectKey } from '@/features/projects/use-projects';
 import { STUDIOS_KEY } from '@/features/studios/use-studios';
-import { API_URL } from '@/lib/api-client';
+import { refreshSession } from '@/lib/api-client';
 import { createBoardSocket } from '@/lib/socket-client';
 
 import { boardKey } from './use-board';
@@ -194,7 +194,7 @@ export function applyBoardEvent(
           if (task.assignee?.id.toLowerCase() !== targetUserId) return task;
           columnChanged = true;
           changed = true;
-          return { ...task, assignee: null };
+          return { ...task, assignee: null, version: task.version + 1 };
         });
         return columnChanged ? { ...column, tasks: nextTasks } : column;
       });
@@ -229,15 +229,12 @@ export function useBoardSocket(
 
   const currentUserId = sessionQuery.data?.id;
   const currentUserIdRef = useRef<string | undefined>(currentUserId);
+  currentUserIdRef.current = currentUserId;
   const accessRevokedRef = useRef(false);
 
   const [isOffline, setIsOffline] = useState(false);
   const [accessRevoked, setAccessRevoked] = useState(false);
   const [accessRevokedMessage, setAccessRevokedMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    currentUserIdRef.current = currentUserId;
-  }, [currentUserId]);
 
   useEffect(() => {
     accessRevokedRef.current = false;
@@ -303,11 +300,18 @@ export function useBoardSocket(
 
       if (error.message === 'unauthorized' && !refreshingAuth) {
         refreshingAuth = true;
-        void fetch(`${API_URL}/auth/refresh`, {
-          method: 'POST',
-          credentials: 'include',
-        })
-          .catch(() => undefined)
+        void refreshSession()
+          .then((refreshed) => {
+            if (!active) return;
+            if (refreshed) {
+              if (!accessRevokedRef.current) {
+                socket.connect();
+              }
+              return;
+            }
+            socket.disconnect();
+            void queryClient.invalidateQueries({ queryKey: SESSION_KEY });
+          })
           .finally(() => {
             refreshingAuth = false;
           });
@@ -355,7 +359,9 @@ export function useBoardSocket(
         setAccessRevokedMessage('Вас отключили от проекта или удалили из студии.');
         setIsOffline(false);
         socket.disconnect();
-        void queryClient.invalidateQueries({ queryKey: projectKey(projectId) });
+        void queryClient.cancelQueries({ queryKey: boardKey(projectId) });
+        queryClient.removeQueries({ queryKey: boardKey(projectId) });
+        queryClient.removeQueries({ queryKey: projectMembersKey(projectId) });
         void queryClient.invalidateQueries({ queryKey: STUDIOS_KEY });
         return;
       }
@@ -371,6 +377,7 @@ export function useBoardSocket(
       });
 
       void queryClient.invalidateQueries({ queryKey: projectMembersKey(projectId) });
+      void queryClient.invalidateQueries({ queryKey: boardKey(projectId) });
     };
 
     const handleAccessChanged = (event: BoardEvent<AccessChangedPayload>) => {

@@ -130,7 +130,7 @@ export function TaskDialog({
 }: TaskDialogProps) {
   const isReadOnly = !canManageTasks && mode === 'edit' && Boolean(task);
   const canRenderForm = canManageTasks && (mode === 'create' || Boolean(task));
-  const formKey = `${mode}-${task?.id ?? 'new'}-${task?.version ?? 0}-${initialStage ?? 'default'}`;
+  const formKey = `${mode}-${task?.id ?? 'new'}-${canManageTasks ? 'edit' : 'view'}`;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -250,6 +250,7 @@ function TaskFormContent({
   const deleteTask = useDeleteTask(projectId);
 
   const isEdit = mode === 'edit' && Boolean(task);
+  const [initialVersion] = useState<number>(() => task?.version ?? 0);
 
   const [title, setTitle] = useState(isEdit && task ? task.title : '');
   const [type, setType] = useState<TaskType>(isEdit && task ? task.type : TaskType.SHOOTING);
@@ -314,7 +315,7 @@ function TaskFormContent({
 
     if (isEdit && task) {
       const dto: UpdateTaskDto = {
-        expectedVersion: task.version,
+        expectedVersion: initialVersion,
         title: trimmedTitle,
         type,
         priority,
