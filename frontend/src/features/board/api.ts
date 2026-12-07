@@ -43,4 +43,6 @@ export const boardApi = {
     api.delete<void>(`/projects/${projectId}/tasks/${taskId}`),
   moveTask: (projectId: string, taskId: string, dto: MoveTaskDto) =>
     api.post<TaskMoveResponse>(`/projects/${projectId}/tasks/${taskId}/move`, dto),
+  undoBoard: (projectId: string) => api.post<TaskMoveResponse>(`/projects/${projectId}/board/undo`),
+  redoBoard: (projectId: string) => api.post<TaskMoveResponse>(`/projects/${projectId}/board/redo`),
 };
