@@ -75,14 +75,22 @@ export class ProjectsController {
 
   @Post(':id/members')
   @ProjectAccess(ProjectAction.MANAGE)
-  public async addMember(@Param('id') id: string, @Body() dto: AddProjectMemberDto): Promise<ProjectMemberDto> {
-    return toMemberDto(await this.projects.addMember(id, dto.userId));
+  public async addMember(
+    @Param('id') id: string,
+    @Body() dto: AddProjectMemberDto,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<ProjectMemberDto> {
+    return toMemberDto(await this.projects.addMember(id, dto.userId, actor.id));
   }
 
   @Delete(':id/members/:userId')
   @ProjectAccess(ProjectAction.MANAGE)
   @HttpCode(HttpStatus.NO_CONTENT)
-  public async removeMember(@Param('id') id: string, @Param('userId', MEMBER_ID) userId: string): Promise<void> {
-    await this.projects.removeMember(id, userId);
+  public async removeMember(
+    @Param('id') id: string,
+    @Param('userId', MEMBER_ID) userId: string,
+    @CurrentUser() actor: AuthenticatedUser,
+  ): Promise<void> {
+    await this.projects.removeMember(id, userId, actor.id);
   }
 }

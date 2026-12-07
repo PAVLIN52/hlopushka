@@ -22,6 +22,12 @@ interface ITaskPlacement {
   afterId?: string;
 }
 
+export interface IMoveTaskData extends ITaskPlacement {
+  projectId: string;
+  expectedVersion: number;
+  toStage: Stage;
+}
+
 export interface ICreateTaskData extends ITaskPlacement {
   projectId: string;
   authorId: string;
@@ -66,6 +72,16 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     return row ? this.toTask(row) : null;
   }
 
+  /** Ищет задачу только в указанном проекте. */
+  public async findInProject(projectId: string, id: string): Promise<Task> {
+    const row = await this.prisma.task.findUnique({
+      where: { id, projectId },
+      include: WITH_ASSIGNEE,
+    });
+    if (!row) throw this.notFound(id);
+    return this.toTask(row);
+  }
+
   /** Загружает задачи проекта в порядке этапов и позиций. */
   public async findByProjectOrdered(projectId: string): Promise<Task[]> {
     const rows = await this.prisma.task.findMany({
@@ -82,16 +98,7 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     const { beforeId, afterId, ...task } = data;
     const row = await this.prisma.$transaction(async (tx) => {
       await this.lockAssignee(tx, task.projectId, task.assigneeId);
-      const project = await tx.$queryRaw<{ id: string }[]>`
-        SELECT id FROM "Project" WHERE id = ${task.projectId}::uuid FOR NO KEY UPDATE
-      `;
-      if (project.length === 0) {
-        throw new NotFoundException(
-          'Проект не найден',
-          task.projectId,
-          ErrorCodes.PROJECT_NOT_FOUND,
-        );
-      }
+      await this.lockProjectPlacement(tx, task.projectId);
       const rank = await this.calculateRank(tx, task.projectId, task.stage, { beforeId, afterId });
       return tx.task.create({ data: { ...task, rank }, include: WITH_ASSIGNEE });
     });
@@ -107,22 +114,27 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     const { projectId, expectedVersion, ...changes } = data;
     const where = { id, projectId };
     const row = await this.prisma.$transaction(async (tx) => {
-      const current = await tx.task.findUnique({ where, select: { version: true } });
-      if (!current) throw this.notFound(id);
-      if (current.version !== expectedVersion)
-        throw this.versionConflict(id, expectedVersion, current.version);
-
+      await this.readAtVersion(tx, where, expectedVersion);
       await this.lockAssignee(tx, projectId, changes.assigneeId);
-      const { count } = await tx.task.updateMany({
-        where: { ...where, version: expectedVersion },
-        data: { ...changes, version: { increment: 1 } },
-      });
-      if (count === 0) {
-        const latest = await tx.task.findUnique({ where, select: { version: true } });
-        if (!latest) throw this.notFound(id);
-        throw this.versionConflict(id, expectedVersion, latest.version);
-      }
-      return tx.task.findUniqueOrThrow({ where, include: WITH_ASSIGNEE });
+      return this.writeAtVersion(tx, where, expectedVersion, changes);
+    });
+    return this.toTask(row);
+  }
+
+  /** Проверяет переход и сохраняет новую позицию в одной транзакции. */
+  public async moveWithVersion(
+    id: string,
+    data: IMoveTaskData,
+    validateTransition: (from: Stage) => void,
+  ): Promise<Task> {
+    const { projectId, expectedVersion, toStage, beforeId, afterId } = data;
+    const where = { id, projectId };
+    const row = await this.prisma.$transaction(async (tx) => {
+      await this.lockProjectPlacement(tx, projectId);
+      const current = await this.readAtVersion(tx, where, expectedVersion);
+      validateTransition(current.stage as Stage);
+      const rank = await this.calculateRank(tx, projectId, toStage, { beforeId, afterId }, id);
+      return this.writeAtVersion(tx, where, expectedVersion, { stage: toStage, rank });
     });
     return this.toTask(row);
   }
@@ -139,6 +151,55 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
   private async deleteTask(id: string, projectId?: string): Promise<void> {
     const { count } = await this.prisma.task.deleteMany({ where: { id, projectId } });
     if (count === 0) throw this.notFound(id);
+  }
+
+  private async lockProjectPlacement(
+    tx: Prisma.TransactionClient,
+    projectId: string,
+  ): Promise<void> {
+    const project = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "Project" WHERE id = ${projectId}::uuid FOR NO KEY UPDATE
+    `;
+    if (project.length === 0) {
+      throw new NotFoundException('Проект не найден', projectId, ErrorCodes.PROJECT_NOT_FOUND);
+    }
+  }
+
+  private async readCurrent(
+    tx: Prisma.TransactionClient,
+    where: { id: string; projectId: string },
+  ) {
+    const current = await tx.task.findUnique({ where, select: { stage: true, version: true } });
+    if (!current) throw this.notFound(where.id);
+    return current;
+  }
+
+  private async readAtVersion(
+    tx: Prisma.TransactionClient,
+    where: { id: string; projectId: string },
+    expectedVersion: number,
+  ) {
+    const current = await this.readCurrent(tx, where);
+    if (current.version !== expectedVersion)
+      throw this.versionConflict(where.id, expectedVersion, current.version);
+    return current;
+  }
+
+  private async writeAtVersion(
+    tx: Prisma.TransactionClient,
+    where: { id: string; projectId: string },
+    expectedVersion: number,
+    changes: Prisma.TaskUncheckedUpdateManyInput,
+  ): Promise<TaskRow> {
+    const { count } = await tx.task.updateMany({
+      where: { ...where, version: expectedVersion },
+      data: { ...changes, version: { increment: 1 } },
+    });
+    if (count === 0) {
+      const current = await this.readCurrent(tx, where);
+      throw this.versionConflict(where.id, expectedVersion, current.version);
+    }
+    return tx.task.findUniqueOrThrow({ where, include: WITH_ASSIGNEE });
   }
 
   private async lockAssignee(
@@ -172,9 +233,13 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
     projectId: string,
     stage: Stage,
     { beforeId, afterId }: ITaskPlacement,
+    excludeId?: string,
   ): Promise<string> {
     const ranks = (
-      await tx.task.findMany({ where: { projectId, stage }, select: { id: true, rank: true } })
+      await tx.task.findMany({
+        where: { projectId, stage, id: excludeId ? { not: excludeId } : undefined },
+        select: { id: true, rank: true },
+      })
     ).sort(compareRank);
     const beforeIndex = beforeId
       ? ranks.findIndex(({ id }) => id === beforeId.toLowerCase())

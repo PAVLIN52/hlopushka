@@ -1,6 +1,7 @@
 import { StudioRole } from '@hlopushka/shared';
 
 import { AccessDeniedException, ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import { BoardEventBus } from '@/core/patterns/observer';
 
 import { StudiosService } from '@/modules/studios/studios.service';
 
@@ -53,6 +54,7 @@ class FakeStudiosService {
 describe('ProjectsService (FR-007, FR-009, FR-011)', () => {
   let repo: FakeProjectsRepository;
   let service: ProjectsService;
+  let notify: jest.SpyInstance;
 
   beforeEach(() => {
     repo = new FakeProjectsRepository();
@@ -65,7 +67,9 @@ describe('ProjectsService (FR-007, FR-009, FR-011)', () => {
         ['vika', StudioRole.MEMBER],
       ]),
     );
-    service = new ProjectsService(repo as unknown as ProjectsRepository, studios as unknown as StudiosService);
+    const events = new BoardEventBus();
+    notify = jest.spyOn(events, 'notify');
+    service = new ProjectsService(repo as unknown as ProjectsRepository, studios as unknown as StudiosService, events);
   });
 
   describe('listInStudio', () => {
@@ -82,36 +86,61 @@ describe('ProjectsService (FR-007, FR-009, FR-011)', () => {
 
   describe('addMember', () => {
     it('подключает сотрудника студии', async () => {
-      const added = await service.addMember(PROJECT_ID, 'borya');
+      const added = await service.addMember(PROJECT_ID, 'borya', 'anya');
 
       expect(added.member).toMatchObject({ projectId: PROJECT_ID, userId: 'borya' });
       expect(repo.members.has('borya')).toBe(true);
+      expect(notify).toHaveBeenCalledWith({
+        type: 'member.added',
+        projectId: PROJECT_ID,
+        actorId: 'anya',
+        occurredAt: expect.any(String),
+        payload: added.member.toDto(added.user),
+      });
     });
 
     it('человек не из студии → NOT_STUDIO_MEMBER', async () => {
-      const act = service.addMember(PROJECT_ID, 'stranger');
+      const act = service.addMember(PROJECT_ID, 'stranger', 'anya');
       await expect(act).rejects.toBeInstanceOf(ValidationException);
       await expect(act).rejects.toMatchObject({ code: ErrorCodes.NOT_STUDIO_MEMBER });
     });
 
     it('уже подключён → MEMBER_ALREADY_EXISTS', async () => {
-      await expect(service.addMember(PROJECT_ID, 'anya')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_ALREADY_EXISTS });
+      await expect(service.addMember(PROJECT_ID, 'anya', 'anya')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_ALREADY_EXISTS });
     });
 
     it('проекта нет → PROJECT_NOT_FOUND', async () => {
-      await expect(service.addMember('other', 'borya')).rejects.toMatchObject({ code: ErrorCodes.PROJECT_NOT_FOUND });
+      await expect(service.addMember('other', 'borya', 'anya')).rejects.toMatchObject({ code: ErrorCodes.PROJECT_NOT_FOUND });
     });
   });
 
   describe('removeMember', () => {
     it('отключает участника', async () => {
       repo.members.add('borya');
-      await service.removeMember(PROJECT_ID, 'borya');
+      await service.removeMember(PROJECT_ID, 'borya', 'anya');
       expect(repo.members.has('borya')).toBe(false);
+      expect(notify).toHaveBeenCalledWith({
+        type: 'member.removed',
+        projectId: PROJECT_ID,
+        actorId: 'anya',
+        occurredAt: expect.any(String),
+        payload: { userId: 'borya' },
+      });
+    });
+
+    it('публикует идентификаторы UUID в нижнем регистре', async () => {
+      repo.members.add('BORYA');
+
+      await service.removeMember('PROJECT-1', 'BORYA', 'anya');
+
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: PROJECT_ID, payload: { userId: 'borya' } }),
+      );
     });
 
     it('не подключён → MEMBER_NOT_FOUND', async () => {
-      await expect(service.removeMember(PROJECT_ID, 'vika')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_NOT_FOUND });
+            await expect(service.removeMember(PROJECT_ID, 'vika', 'anya')).rejects.toMatchObject({ code: ErrorCodes.MEMBER_NOT_FOUND });
+      expect(notify).not.toHaveBeenCalled();
     });
   });
 

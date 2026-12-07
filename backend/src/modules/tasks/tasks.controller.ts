@@ -14,11 +14,13 @@ import { UuidPipe } from '@/common/pipes/uuid.pipe';
 import { createValidationPipe } from '@/common/pipes/validation.pipe';
 
 import { CreateTaskDto } from './dto/create-task.dto';
+import { IMoveTaskInput, MoveTaskDto } from './dto/move-task.dto';
 import { UpdateTaskDto } from './dto/update-task.dto';
-import { ITaskWriteResult, TasksService } from './tasks.service';
+import { ITaskMoveResult, ITaskWriteResult, TasksService } from './tasks.service';
 
 const TASK_ID = new UuidPipe('Задача не найдена', ErrorCodes.TASK_NOT_FOUND);
 const CREATE_TASK_BODY = createValidationPipe(ErrorCodes.TASK_VALIDATION, CreateTaskDto);
+const MOVE_TASK_BODY = createValidationPipe(ErrorCodes.TASK_VALIDATION, MoveTaskDto);
 const UPDATE_TASK_BODY = createValidationPipe(ErrorCodes.TASK_VALIDATION, UpdateTaskDto);
 
 /** Маршруты управления карточками для руководителя студии. */
@@ -41,9 +43,22 @@ export class TasksController {
   public update(
     @Param('id') projectId: string,
     @Param('taskId', TASK_ID) taskId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Body(UPDATE_TASK_BODY) dto: UpdateTaskContract,
   ): Promise<ITaskWriteResult> {
-    return this.tasks.update(projectId, taskId, dto);
+    return this.tasks.update(projectId, taskId, user.id, dto);
+  }
+
+  @Post(':taskId/move')
+  @ProjectAccess(ProjectAction.MOVE_TASKS)
+  @HttpCode(HttpStatus.OK)
+  public move(
+    @Param('id') projectId: string,
+    @Param('taskId', TASK_ID) taskId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body(MOVE_TASK_BODY) dto: IMoveTaskInput,
+  ): Promise<ITaskMoveResult> {
+    return this.tasks.move(projectId, taskId, user.id, dto);
   }
 
   @Delete(':taskId')
@@ -52,7 +67,8 @@ export class TasksController {
   public delete(
     @Param('id') projectId: string,
     @Param('taskId', TASK_ID) taskId: string,
+    @CurrentUser() user: AuthenticatedUser,
   ): Promise<void> {
-    return this.tasks.delete(projectId, taskId);
+    return this.tasks.delete(projectId, taskId, user.id);
   }
 }

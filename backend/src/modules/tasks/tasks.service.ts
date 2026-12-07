@@ -1,11 +1,23 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 
-import { CreateTaskDto, TaskDto, TaskType, UpdateTaskDto } from '@hlopushka/shared';
+import {
+  BoardEvent,
+  BoardHistoryDto,
+  CreateTaskDto,
+  Stage,
+  TaskDto,
+  TaskType,
+  UpdateTaskDto,
+} from '@hlopushka/shared';
 
+import { ConflictException, ErrorCodes } from '@/core/exceptions';
 import { TaskCreatorRegistry } from '@/core/patterns/factory';
+import { BoardEventBus } from '@/core/patterns/observer';
+import { TaskStageContext } from '@/core/patterns/state';
 
 import { ProjectsService } from '@/modules/projects/projects.service';
 
+import { IMoveTaskInput } from './dto/move-task.dto';
 import { ColorTaskCreator } from './entities/color-task.creator';
 import { EditingTaskCreator } from './entities/editing-task.creator';
 import { GraphicsTaskCreator } from './entities/graphics-task.creator';
@@ -22,6 +34,11 @@ export interface ITaskWriteResult {
   warnings: (typeof DEADLINE_AFTER_PROJECT_DUE)[];
 }
 
+export interface ITaskMoveResult {
+  task: TaskDto;
+  history: BoardHistoryDto;
+}
+
 /** Создание, редактирование и удаление карточек проекта. */
 @Injectable()
 export class TasksService implements OnModuleInit {
@@ -29,6 +46,7 @@ export class TasksService implements OnModuleInit {
     private readonly tasks: TasksRepository,
     private readonly projects: ProjectsService,
     private readonly creators: TaskCreatorRegistry<Task, ITaskData>,
+    private readonly events: BoardEventBus,
   ) {}
 
   public async create(
@@ -45,12 +63,15 @@ export class TasksService implements OnModuleInit {
       stage,
       deadline: dto.deadline === undefined ? undefined : new Date(dto.deadline),
     });
-    return this.toWriteResult(task, dueDate);
+    const result = this.toWriteResult(task, dueDate);
+    await this.publish('task.created', task.data.projectId, authorId, result.task);
+    return result;
   }
 
   public async update(
     projectId: string,
     taskId: string,
+    actorId: string,
     dto: UpdateTaskDto,
   ): Promise<ITaskWriteResult> {
     const { dueDate } = await this.projects.getById(projectId);
@@ -60,11 +81,61 @@ export class TasksService implements OnModuleInit {
       projectId,
       deadline: typeof deadline === 'string' ? new Date(deadline) : deadline,
     });
-    return this.toWriteResult(task, dueDate);
+    const result = this.toWriteResult(task, dueDate);
+    await this.publish('task.updated', task.data.projectId, actorId, result.task);
+    return result;
   }
 
-  public delete(projectId: string, taskId: string): Promise<void> {
-    return this.tasks.deleteInProject(projectId, taskId);
+  public async move(
+    projectId: string,
+    taskId: string,
+    actorId: string,
+    dto: IMoveTaskInput,
+  ): Promise<ITaskMoveResult> {
+    const validate = (from: Stage): void => new TaskStageContext(from).transitionTo(dto.toStage);
+    const attempt = (expectedVersion: number): Promise<Task> =>
+      this.tasks.moveWithVersion(taskId, { ...dto, projectId, expectedVersion }, validate);
+
+    let task: Task;
+    try {
+      task = await attempt(dto.expectedVersion);
+    } catch (error) {
+      if (!(error instanceof ConflictException) || error.code !== ErrorCodes.TASK_VERSION_CONFLICT)
+        throw error;
+      const current = await this.tasks.findInProject(projectId, taskId);
+      task = await attempt(current.data.version);
+    }
+
+    const result = task.toDto(new Date());
+    await this.publish('task.moved', task.data.projectId, actorId, {
+      taskId: result.id,
+      stage: result.stage,
+      rank: result.rank,
+      version: result.version,
+    });
+    return { task: result, history: { canUndo: false, canRedo: false } };
+  }
+
+  public async delete(projectId: string, taskId: string, actorId: string): Promise<void> {
+    await this.tasks.deleteInProject(projectId, taskId);
+    await this.publish('task.deleted', projectId.toLowerCase(), actorId, {
+      taskId: taskId.toLowerCase(),
+    });
+  }
+
+  private publish(
+    type: BoardEvent['type'],
+    projectId: string,
+    actorId: string,
+    payload: unknown,
+  ): Promise<void> {
+    return this.events.notify({
+      type,
+      projectId,
+      actorId,
+      occurredAt: new Date().toISOString(),
+      payload,
+    });
   }
 
   private toWriteResult(task: Task, projectDue: Date | null): ITaskWriteResult {

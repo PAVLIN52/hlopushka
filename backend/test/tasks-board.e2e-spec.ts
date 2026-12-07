@@ -68,6 +68,106 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     return (await head.agent.get(boardUrl()).expect(200)).body as BoardDto;
   }
 
+  it('участник переносит карточку между соседями и переставляет её в той же колонке', async () => {
+    const member = await signUp(app, 'Mover');
+    await addToStudio(head, studioId, member);
+    await connect(head, projectId, member);
+    const first = await createTask({ stage: Stage.EDITING });
+    const last = await createTask({ stage: Stage.EDITING });
+    const task = await createTask();
+    const url = `${taskUrl(task.id)}/move`;
+
+    const moved = await member.agent
+      .post(url)
+      .send({
+        expectedVersion: 0,
+        toStage: Stage.EDITING,
+        afterId: first.id,
+        beforeId: last.id,
+      })
+      .expect(200);
+    expect(moved.body).toMatchObject({
+      task: { id: task.id, stage: Stage.EDITING, version: 1 },
+      history: { canUndo: false, canRedo: false },
+    });
+    const editingTasks = async () =>
+      (await readBoard()).columns
+        .find(({ stage }) => stage === Stage.EDITING)
+        ?.tasks.map(({ id }) => id);
+    expect(await editingTasks()).toEqual([first.id, task.id, last.id]);
+
+    await member.agent.post(url).send({ expectedVersion: 1, toStage: Stage.EDITING }).expect(200);
+    expect(await editingTasks()).toEqual([first.id, last.id, task.id]);
+  });
+
+  it('повторяет перенос с актуальной версией и заново проверяет исходный этап', async () => {
+    const task = await createTask({ stage: Stage.COLOR });
+    const url = `${taskUrl(task.id)}/move`;
+    const move = (expectedVersion: number, toStage: Stage) =>
+      head.agent.post(url).send({ expectedVersion, toStage });
+
+    await move(0, Stage.PREPRODUCTION).expect(200);
+    const denied = await move(0, Stage.DELIVERY).expect(400);
+    expect(denied.body).toMatchObject({
+      code: 'STAGE_TRANSITION_FORBIDDEN',
+      value: {
+        from: Stage.PREPRODUCTION,
+        to: Stage.DELIVERY,
+      },
+    });
+
+    const retried = await move(0, Stage.SOUND).expect(200);
+    expect(retried.body.task).toMatchObject({ stage: Stage.SOUND, version: 2 });
+  });
+
+  it('отказывает сотруднику без доступа к проекту и защищает карточки соседнего проекта', async () => {
+    const outsider = await signUp(app, 'Outsider');
+    await addToStudio(head, studioId, outsider);
+    const otherProject = await createProject(head, studioId, { title: 'Другой проект' });
+    const task = await createTask();
+    const otherTask = await createTask({ stage: Stage.EDITING }, otherProject);
+    const move = { expectedVersion: 0, toStage: Stage.EDITING };
+
+    const denied = await outsider.agent
+      .post(`${taskUrl(task.id)}/move`)
+      .send(move)
+      .expect(403);
+    expect(denied.body.code).toBe('PROJECT_ACCESS_DENIED');
+    const missing = await head.agent
+      .post(`${taskUrl(otherTask.id)}/move`)
+      .send(move)
+      .expect(404);
+    expect(missing.body.code).toBe('TASK_NOT_FOUND');
+    const neighbor = await head.agent
+      .post(`${taskUrl(task.id)}/move`)
+      .send({ ...move, beforeId: otherTask.id })
+      .expect(400);
+    expect(neighbor.body.code).toBe('TASK_VALIDATION');
+  });
+
+  it('сохраняет разные ранги при одновременных переносах в одну позицию', async () => {
+    const first = await createTask({ stage: Stage.EDITING });
+    const last = await createTask({ stage: Stage.EDITING });
+    const tasks = await Promise.all([createTask(), createTask()]);
+    const moved = await Promise.all(
+      tasks.map((task) =>
+        head.agent
+          .post(`${taskUrl(task.id)}/move`)
+          .send({
+            expectedVersion: 0,
+            toStage: Stage.EDITING,
+            afterId: first.id,
+            beforeId: last.id,
+          })
+          .expect(200),
+      ),
+    );
+
+    const ranks = moved.map(({ body }) => (body.task as TaskDto).rank);
+    expect(new Set(ranks).size).toBe(2);
+    expect(ranks.every((rank) => first.rank < rank && rank < last.rank)).toBe(true);
+  });
+
   it('пустая доска отдаёт все шесть этапов и пустую историю', async () => {
     expect(await readBoard()).toEqual({
       columns: STAGE_ORDER.map((stage) => ({ stage, tasks: [] })),
