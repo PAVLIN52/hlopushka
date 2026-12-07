@@ -38,10 +38,18 @@ export interface ICalendarFeedTask {
   project: { id: string; title: string };
 }
 
-/** Набор смен и дедлайнов задач для сборки персонального `.ics`-фида пользователя. */
+/** Дата сдачи проекта, попадающая в персональный `.ics`-фид участника. */
+export interface ICalendarFeedProjectDue {
+  id: string;
+  title: string;
+  dueDate: Date;
+}
+
+/** Набор смен, дедлайнов задач и дат сдачи проектов для сборки персонального `.ics`-фида. */
 export interface ICalendarFeedData {
   events: ICalendarFeedEvent[];
   tasks: ICalendarFeedTask[];
+  projectDueDates?: ICalendarFeedProjectDue[];
 }
 
 /**
@@ -114,7 +122,7 @@ export class CalendarRepository {
    * - только `Task`, где пользователь назначен исполнителем (`assigneeId`), задан `deadline` И он состоит в проекте.
    */
   public async findFeedDataForUser(userId: string): Promise<ICalendarFeedData> {
-    const [events, rawTasks] = await Promise.all([
+    const [events, rawTasks, rawProjects] = await Promise.all([
       this.prisma.projectEvent.findMany({
         where: {
           participants: { some: { userId } },
@@ -150,6 +158,18 @@ export class CalendarRepository {
         },
         orderBy: [{ deadline: 'asc' }, { id: 'asc' }],
       }),
+      this.prisma.project.findMany({
+        where: {
+          dueDate: { not: null },
+          members: { some: { userId } },
+        },
+        select: {
+          id: true,
+          title: true,
+          dueDate: true,
+        },
+        orderBy: [{ dueDate: 'asc' }, { id: 'asc' }],
+      }),
     ]);
 
     const tasks: ICalendarFeedTask[] = rawTasks
@@ -164,6 +184,14 @@ export class CalendarRepository {
         project: task.project,
       }));
 
-    return { events, tasks };
+    const projectDueDates: ICalendarFeedProjectDue[] = rawProjects
+      .filter((project): project is typeof project & { dueDate: Date } => project.dueDate !== null)
+      .map((project) => ({
+        id: project.id,
+        title: project.title,
+        dueDate: project.dueDate,
+      }));
+
+    return { events, tasks, projectDueDates };
   }
 }

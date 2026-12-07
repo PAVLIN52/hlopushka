@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, HttpStatus, Param, Post, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, HttpCode, HttpStatus, Param, Post, Query, Res, UseGuards } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { Response } from 'express';
 
@@ -11,7 +11,8 @@ import { CalendarService } from './calendar.service';
 
 const ICS_CONTENT_TYPE = 'text/calendar; charset=utf-8';
 const ICS_CACHE_CONTROL = 'no-store, private';
-const ICS_CONTENT_DISPOSITION = 'inline; filename="hlopushka.ics"';
+const ICS_INLINE_DISPOSITION = 'inline; filename="hlopushka.ics"';
+const ICS_ATTACHMENT_DISPOSITION = 'attachment; filename="hlopushka.ics"';
 
 /**
  * HTTP-эндпоинты персональной календарной подписки и публичного `.ics`-фида (US4, FR-204).
@@ -40,12 +41,16 @@ export class CalendarController {
   @Get(':tokenFile')
   public async getFeed(
     @Param('tokenFile') tokenFile: string,
+    @Query('download') download: string | undefined,
     @Res({ passthrough: true }) res: Response,
   ): Promise<string> {
     const ics = await this.calendar.buildUserFeedIcs(tokenFile);
     res.setHeader('Content-Type', ICS_CONTENT_TYPE);
     res.setHeader('Cache-Control', ICS_CACHE_CONTROL);
-    res.setHeader('Content-Disposition', ICS_CONTENT_DISPOSITION);
+    res.setHeader(
+      'Content-Disposition',
+      download === '1' ? ICS_ATTACHMENT_DISPOSITION : ICS_INLINE_DISPOSITION,
+    );
     return ics;
   }
 }

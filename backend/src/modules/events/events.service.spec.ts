@@ -105,7 +105,7 @@ class FakeEventsRepository {
         if (isHead) return true;
         return this.projectMembers.get(project.id)?.has(userId) ?? false;
       })
-      .map((project) => ({ id: project.id, title: project.title }));
+      .map((project) => ({ id: project.id, title: project.title, dueDate: null }));
   }
 
   public async create(data: CreateProjectEventData): Promise<ProjectEventRecord> {

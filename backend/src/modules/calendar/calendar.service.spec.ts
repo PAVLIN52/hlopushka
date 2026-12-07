@@ -99,6 +99,9 @@ describe('CalendarService — персональная webcal://-подписк�
       expect(sub).toEqual({
         feedUrl: `https://app.hlopushka.ru/api/calendar/${savedToken}.ics`,
         webcalUrl: `webcal://app.hlopushka.ru/api/calendar/${savedToken}.ics`,
+        googleCalendarUrl: `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
+          `webcal://app.hlopushka.ru/api/calendar/${savedToken}.ics`,
+        )}`,
       });
     });
 
@@ -112,6 +115,9 @@ describe('CalendarService — персональная webcal://-подписк�
       expect(sub).toEqual({
         feedUrl: `https://app.hlopushka.ru/api/calendar/${existing}.ics`,
         webcalUrl: `webcal://app.hlopushka.ru/api/calendar/${existing}.ics`,
+        googleCalendarUrl: `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
+          `webcal://app.hlopushka.ru/api/calendar/${existing}.ics`,
+        )}`,
       });
     });
 
@@ -128,6 +134,9 @@ describe('CalendarService — персональная webcal://-подписк�
       expect(sub).toEqual({
         feedUrl: `http://localhost:4000/api/calendar/${token}.ics`,
         webcalUrl: `webcal://localhost:4000/api/calendar/${token}.ics`,
+        googleCalendarUrl: `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(
+          `webcal://localhost:4000/api/calendar/${token}.ics`,
+        )}`,
       });
     });
   });
