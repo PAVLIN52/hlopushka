@@ -11,6 +11,12 @@ import {
 } from '@hlopushka/shared';
 
 import { ConflictException, ErrorCodes } from '@/core/exceptions';
+import {
+  ITaskMover,
+  MovedTaskSnapshot,
+  MoveTaskParams,
+  RestoreTaskPlacementParams,
+} from '@/core/patterns/command';
 import { TaskCreatorRegistry } from '@/core/patterns/factory';
 import { BoardEventBus } from '@/core/patterns/observer';
 import { TaskStageContext } from '@/core/patterns/state';
@@ -25,7 +31,7 @@ import { OtherTaskCreator } from './entities/other-task.creator';
 import { ShootingTaskCreator } from './entities/shooting-task.creator';
 import { SoundTaskCreator } from './entities/sound-task.creator';
 import { ITaskData, Task } from './entities/task.entity';
-import { TasksRepository } from './tasks.repository';
+import { IMovedTaskRecord, TasksRepository } from './tasks.repository';
 
 const DEADLINE_AFTER_PROJECT_DUE = 'DEADLINE_AFTER_PROJECT_DUE';
 
@@ -39,9 +45,9 @@ export interface ITaskMoveResult {
   history: BoardHistoryDto;
 }
 
-/** Создание, редактирование и удаление карточек проекта. */
+/** Создание, редактирование, перемещение и удаление карточек проекта. */
 @Injectable()
-export class TasksService implements OnModuleInit {
+export class TasksService implements OnModuleInit, ITaskMover {
   constructor(
     private readonly tasks: TasksRepository,
     private readonly projects: ProjectsService,
@@ -92,34 +98,63 @@ export class TasksService implements OnModuleInit {
     actorId: string,
     dto: IMoveTaskInput,
   ): Promise<ITaskMoveResult> {
-    const validate = (from: Stage): void => new TaskStageContext(from).transitionTo(dto.toStage);
-    const attempt = (expectedVersion: number): Promise<Task> =>
-      this.tasks.moveWithVersion(taskId, { ...dto, projectId, expectedVersion }, validate);
+    const { task } = await this.moveTask({ projectId, taskId, actorId, ...dto });
+    return { task, history: { canUndo: false, canRedo: false } };
+  }
 
-    let task: Task;
+  /** Перемещает задачу в другой этап или позицию и возвращает снимок для команды отмены. */
+  public async moveTask(params: MoveTaskParams): Promise<MovedTaskSnapshot> {
+    const { projectId, taskId, actorId, expectedVersion, toStage, beforeId, afterId } = params;
+    const validate = (from: Stage): void => new TaskStageContext(from).transitionTo(toStage);
+    const attempt = (version: number): Promise<IMovedTaskRecord> =>
+      this.tasks.moveWithSnapshot(
+        taskId,
+        { projectId, expectedVersion: version, toStage, beforeId, afterId },
+        validate,
+      );
+
+    let moved: IMovedTaskRecord;
     try {
-      task = await attempt(dto.expectedVersion);
+      moved = await attempt(expectedVersion);
     } catch (error) {
       if (!(error instanceof ConflictException) || error.code !== ErrorCodes.TASK_VERSION_CONFLICT)
         throw error;
       const current = await this.tasks.findInProject(projectId, taskId);
-      task = await attempt(current.data.version);
+      moved = await attempt(current.data.version);
     }
 
-    const result = task.toDto(new Date());
-    await this.publish('task.moved', task.data.projectId, actorId, {
-      taskId: result.id,
-      stage: result.stage,
-      rank: result.rank,
-      version: result.version,
-    });
-    return { task: result, history: { canUndo: false, canRedo: false } };
+    const dto = moved.task.toDto(new Date());
+    await this.publishMoved(moved.task.data.projectId, actorId, dto);
+    return { task: dto, before: moved.before, versionBefore: moved.versionBefore };
+  }
+
+  /** Восстанавливает этап и позицию задачи при отмене или повторе без повтора при конфликте. */
+  public async restoreTaskPlacement(params: RestoreTaskPlacementParams): Promise<TaskDto> {
+    const { projectId, taskId, actorId, expectedVersion, toStage, rank } = params;
+    const validate = (from: Stage): void => new TaskStageContext(from).transitionTo(toStage);
+    const task = await this.tasks.restoreWithVersion(
+      taskId,
+      { projectId, expectedVersion, toStage, rank },
+      validate,
+    );
+    const dto = task.toDto(new Date());
+    await this.publishMoved(task.data.projectId, actorId, dto);
+    return dto;
   }
 
   public async delete(projectId: string, taskId: string, actorId: string): Promise<void> {
     await this.tasks.deleteInProject(projectId, taskId);
     await this.publish('task.deleted', projectId.toLowerCase(), actorId, {
       taskId: taskId.toLowerCase(),
+    });
+  }
+
+  private publishMoved(projectId: string, actorId: string, dto: TaskDto): Promise<void> {
+    return this.publish('task.moved', projectId, actorId, {
+      taskId: dto.id,
+      stage: dto.stage,
+      rank: dto.rank,
+      version: dto.version,
     });
   }
 

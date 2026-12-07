@@ -88,7 +88,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
       .expect(200);
     expect(moved.body).toMatchObject({
       task: { id: task.id, stage: Stage.EDITING, version: 1 },
-      history: { canUndo: false, canRedo: false },
+      history: { canUndo: true, canRedo: false },
     });
     const editingTasks = async () =>
       (await readBoard()).columns
@@ -429,5 +429,129 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
       );
     }
     expect((await readBoard()).columns[0]?.tasks).toEqual([task]);
+  });
+
+  it('отменяет и повторяет цепочку из трёх перемещений, сохраняя историю отдельно по пользователям', async () => {
+    const member = await signUp(app, 'UndoMember');
+    await addToStudio(head, studioId, member);
+    await connect(head, projectId, member);
+    const task = await createTask({ stage: Stage.PREPRODUCTION });
+    const initialRank = task.rank;
+    const moveUrl = `${taskUrl(task.id)}/move`;
+
+    const m1 = await member.agent
+      .post(moveUrl)
+      .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+      .expect(200);
+    expect(m1.body.history).toEqual({ canUndo: true, canRedo: false });
+
+    const m2 = await member.agent
+      .post(moveUrl)
+      .send({ expectedVersion: 1, toStage: Stage.EDITING })
+      .expect(200);
+    const m3 = await member.agent
+      .post(moveUrl)
+      .send({ expectedVersion: 2, toStage: Stage.SOUND })
+      .expect(200);
+    const finalRank = (m3.body.task as TaskDto).rank;
+
+    // У другого пользователя история пуста, а у выполнившего перенос — активна.
+    expect((await head.agent.get(boardUrl()).expect(200)).body.history).toEqual({
+      canUndo: false,
+      canRedo: false,
+    });
+    expect((await head.agent.post(`${boardUrl()}/undo`).expect(400)).body.code).toBe(
+      'NOTHING_TO_UNDO',
+    );
+    expect((await member.agent.get(boardUrl()).expect(200)).body.history).toEqual({
+      canUndo: true,
+      canRedo: false,
+    });
+
+    const u1 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
+    expect(u1.body).toMatchObject({
+      task: { id: task.id, stage: Stage.EDITING, rank: (m2.body.task as TaskDto).rank },
+      history: { canUndo: true, canRedo: true },
+    });
+    const u2 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
+    expect(u2.body).toMatchObject({
+      task: { id: task.id, stage: Stage.SHOOTING, rank: (m1.body.task as TaskDto).rank },
+      history: { canUndo: true, canRedo: true },
+    });
+    const u3 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
+    expect(u3.body).toMatchObject({
+      task: { id: task.id, stage: Stage.PREPRODUCTION, rank: initialRank },
+      history: { canUndo: false, canRedo: true },
+    });
+    expect((await member.agent.post(`${boardUrl()}/undo`).expect(400)).body.code).toBe(
+      'NOTHING_TO_UNDO',
+    );
+
+    await member.agent.post(`${boardUrl()}/redo`).expect(200);
+    await member.agent.post(`${boardUrl()}/redo`).expect(200);
+    const r3 = await member.agent.post(`${boardUrl()}/redo`).expect(200);
+    expect(r3.body).toMatchObject({
+      task: { id: task.id, stage: Stage.SOUND, rank: finalRank },
+      history: { canUndo: true, canRedo: false },
+    });
+    expect((await member.agent.post(`${boardUrl()}/redo`).expect(400)).body.code).toBe(
+      'NOTHING_TO_REDO',
+    );
+  });
+
+  it('отклоняет отмену при чужом изменении или удалении задачи и удаляет сломанную команду из истории', async () => {
+    const member = await signUp(app, 'ConflictMember');
+    await addToStudio(head, studioId, member);
+    await connect(head, projectId, member);
+    const first = await createTask({ title: 'Первая' });
+    const second = await createTask({ title: 'Вторая' });
+    const third = await createTask({ title: 'Третья' });
+
+    await member.agent
+      .post(`${taskUrl(first.id)}/move`)
+      .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+      .expect(200);
+    await member.agent
+      .post(`${taskUrl(second.id)}/move`)
+      .send({ expectedVersion: 0, toStage: Stage.EDITING })
+      .expect(200);
+    await member.agent
+      .post(`${taskUrl(third.id)}/move`)
+      .send({ expectedVersion: 0, toStage: Stage.COLOR })
+      .expect(200);
+
+    // Руководитель удаляет третью задачу и редактирует вторую.
+    await head.agent.delete(taskUrl(third.id)).expect(204);
+    await head.agent
+      .patch(taskUrl(second.id))
+      .send({ expectedVersion: 1, title: 'Изменена руководителем' })
+      .expect(200);
+
+    // Отмена третьей → 404 TASK_NOT_FOUND, команда удалена из истории.
+    expect((await member.agent.post(`${boardUrl()}/undo`).expect(404)).body.code).toBe(
+      'TASK_NOT_FOUND',
+    );
+    // Отмена второй → 409 TASK_VERSION_CONFLICT, команда удалена из истории.
+    expect((await member.agent.post(`${boardUrl()}/undo`).expect(409)).body.code).toBe(
+      'TASK_VERSION_CONFLICT',
+    );
+    // Следующая отмена сразу возвращает первую задачу в исходный этап.
+    const reverted = await member.agent.post(`${boardUrl()}/undo`).expect(200);
+    expect(reverted.body).toMatchObject({
+      task: { id: first.id, stage: Stage.PREPRODUCTION },
+      history: { canUndo: false, canRedo: true },
+    });
+  });
+
+  it('отказывает постороннему и неподключённому сотруднику в undo и redo', async () => {
+    const disconnected = await signUp(app, 'NoBoardAccess');
+    await addToStudio(head, studioId, disconnected);
+
+    expect((await disconnected.agent.post(`${boardUrl()}/undo`).expect(403)).body.code).toBe(
+      'PROJECT_ACCESS_DENIED',
+    );
+    expect((await disconnected.agent.post(`${boardUrl()}/redo`).expect(403)).body.code).toBe(
+      'PROJECT_ACCESS_DENIED',
+    );
   });
 });
