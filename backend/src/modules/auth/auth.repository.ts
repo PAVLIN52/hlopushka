@@ -47,6 +47,15 @@ export class RefreshSessionsRepository
     await this.prisma.refreshSession.delete({ where: { id } }).catch(() => undefined);
   }
 
+  /** Атомарно помечает активную сессию как использованную и возвращает `true`, если отзыв выполнился. */
+  public async consumeActive(id: string, now: Date): Promise<boolean> {
+    const { count } = await this.prisma.refreshSession.updateMany({
+      where: { id, revokedAt: null, expiresAt: { gt: now } },
+      data: { revokedAt: now },
+    });
+    return count === 1;
+  }
+
   /** Отзывает все активные сессии пользователя (при подозрении на кражу токена). */
   public async revokeAllForUser(userId: string): Promise<void> {
     await this.prisma.refreshSession.updateMany({

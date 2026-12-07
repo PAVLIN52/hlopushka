@@ -267,6 +267,65 @@ describe('BoardsService (история команд, изоляция, TTL и d
         code: ErrorCodes.NOTHING_TO_UNDO,
       });
     });
+
+    it('сериализует два одновременных undo по одному ключу без повреждения истории', async () => {
+      await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
+        expectedVersion: 0,
+        toStage: Stage.SHOOTING,
+      });
+      await service.moveTask(PROJECT_A, TASK_2, USER_ANYA, {
+        expectedVersion: 0,
+        toStage: Stage.EDITING,
+      });
+
+      let inFlight = 0;
+      let maxConcurrent = 0;
+      const originalRestore = mover.restoreTaskPlacement.bind(mover);
+      jest.spyOn(mover, 'restoreTaskPlacement').mockImplementation(async (params) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        try {
+          return await originalRestore(params);
+        } finally {
+          inFlight -= 1;
+        }
+      });
+
+      const [firstUndo, secondUndo] = await Promise.all([
+        service.undo(PROJECT_A, USER_ANYA),
+        service.undo(PROJECT_A, USER_ANYA),
+      ]);
+
+      expect(maxConcurrent).toBe(1);
+      expect(firstUndo.task.id).toBe(TASK_2);
+      expect(firstUndo.task.stage).toBe(Stage.SHOOTING);
+      expect(firstUndo.history).toEqual({ canUndo: true, canRedo: true });
+
+      expect(secondUndo.task.id).toBe(TASK_1);
+      expect(secondUndo.task.stage).toBe(Stage.PREPRODUCTION);
+      expect(secondUndo.history).toEqual({ canUndo: false, canRedo: true });
+    });
+
+    it('не оставляет пустую запись в histories, если первый moveTask завершился ошибкой', async () => {
+      jest
+        .spyOn(mover, 'moveTask')
+        .mockRejectedValueOnce(new ValidationException('Ошибка', null, ErrorCodes.VALIDATION));
+
+      await expect(
+        service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
+          expectedVersion: 0,
+          toStage: Stage.SHOOTING,
+        }),
+      ).rejects.toThrow(ValidationException);
+
+      const internals = service as unknown as { histories: Map<string, unknown> };
+      expect(internals.histories.size).toBe(0);
+      expect(service.historyState(USER_ANYA, PROJECT_A)).toEqual({
+        canUndo: false,
+        canRedo: false,
+      });
+    });
   });
 
   describe('evictExpired и TTL (2 часа)', () => {

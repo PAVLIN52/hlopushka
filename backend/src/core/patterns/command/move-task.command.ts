@@ -83,6 +83,7 @@ export class MoveTaskCommand implements ICommand<TaskDto> {
       rank: this.after.rank,
     });
 
+    this.after = { stage: task.stage, rank: task.rank };
     const oldVersionAfter = this.versionAfter;
     this.versionAfter = task.version;
     this.transition =
@@ -112,6 +113,7 @@ export class MoveTaskCommand implements ICommand<TaskDto> {
       rank: this.before.rank,
     });
 
+    this.before = { stage: task.stage, rank: task.rank };
     const oldVersionBefore = this.versionBefore;
     this.versionBefore = task.version;
     this.transition =

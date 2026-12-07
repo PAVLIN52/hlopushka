@@ -243,4 +243,47 @@ describe('MoveTaskCommand', () => {
     expect(afterRedos.rank).toBe(finalRank);
     expect(history.state()).toEqual({ canUndo: true, canRedo: false });
   });
+
+  it('обновляет сохранённые before/after ранги, если restoreTaskPlacement скорректировал ранг из-за коллизии', async () => {
+    const initial = createTask({ stage: Stage.PREPRODUCTION, rank: 'a0', version: 1 });
+    const restoreCalls: RestoreTaskPlacementParams[] = [];
+    let current: TaskDto = { ...initial };
+
+    const adjustingMover: ITaskMover = {
+      moveTask(params) {
+        const before = { stage: current.stage, rank: current.rank };
+        const versionBefore = current.version;
+        current = { ...current, stage: params.toStage, rank: 'a1', version: current.version + 1 };
+        return Promise.resolve({ task: { ...current }, before, versionBefore });
+      },
+      restoreTaskPlacement(params) {
+        restoreCalls.push(params);
+        const adjustedRank = params.rank === 'a0' ? 'Zz' : params.rank === 'a1' ? 'a2' : params.rank;
+        current = { ...current, stage: params.toStage, rank: adjustedRank, version: current.version + 1 };
+        return Promise.resolve({ ...current });
+      },
+    };
+
+    const command = new MoveTaskCommand(adjustingMover, {
+      projectId: 'proj-1',
+      taskId: initial.id,
+      actorId: 'user-1',
+      expectedVersion: 1,
+      toStage: Stage.SHOOTING,
+    });
+
+    await command.execute();
+    const undone = await command.undo();
+    expect(undone.rank).toBe('Zz');
+
+    const redone = await command.execute();
+    expect(redone.rank).toBe('a2');
+
+    const undoneAgain = await command.undo();
+    expect(undoneAgain.rank).toBe('Zz');
+    expect(restoreCalls[2]?.rank).toBe('Zz');
+
+    await command.execute();
+    expect(restoreCalls[3]?.rank).toBe('a2');
+  });
 });

@@ -59,6 +59,36 @@ describe('LinkedList<T>', () => {
     expect(list.first!.next!.prev).toBe(list.first);
   });
 
+  it('повторный remove на уже удалённом или чужом узле не портит head, tail и size', () => {
+    const list = fill(1, 2, 3);
+    const middle = list.first!.next!;
+
+    list.remove(middle);
+    list.remove(middle);
+
+    expect(list.size).toBe(2);
+    expect(list.first?.value).toBe(1);
+    expect(list.last?.value).toBe(3);
+    expect(list.toArray()).toEqual([1, 3]);
+
+    const single = fill(42);
+    const only = single.first!;
+    single.remove(only);
+    single.remove(only);
+
+    expect(single.size).toBe(0);
+    expect(single.first).toBeNull();
+    expect(single.last).toBeNull();
+
+    const foreign = fill(10, 20, 30);
+    list.remove(foreign.first!.next!);
+
+    expect(list.size).toBe(2);
+    expect(list.toArray()).toEqual([1, 3]);
+    expect(foreign.size).toBe(3);
+    expect(foreign.toArray()).toEqual([10, 20, 30]);
+  });
+
   it('итератор обходит элементы и поддерживает for...of и reset', () => {
     const list = fill(10, 20, 30);
     const it = list.iterator();

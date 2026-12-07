@@ -155,11 +155,12 @@ export class StudiosRepository implements IRepository<Studio, CreateStudioData, 
         updateRole: async (userId, role) =>
           this.toMemberDetails(await tx.studioMember.update({ where: where(userId), data: { role }, include: WITH_USER })),
         removeMember: async (userId) => {
+          // Единый порядок блокировок с ProjectsRepository и TasksRepository: Studio → ProjectMember → Task.
+          await tx.projectMember.deleteMany({ where: { userId, project: { studioId } } });
           await tx.task.updateMany({
             where: { project: { studioId }, assigneeId: userId },
             data: { assigneeId: null, version: { increment: 1 } },
           });
-          await tx.projectMember.deleteMany({ where: { userId, project: { studioId } } });
           await tx.studioMember.delete({ where: where(userId) });
         },
       });

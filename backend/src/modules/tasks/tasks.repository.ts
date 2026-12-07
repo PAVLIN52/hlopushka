@@ -69,8 +69,12 @@ const STAGES: readonly string[] = STAGE_ORDER;
 type TaskRow = Prisma.TaskGetPayload<{ include: typeof WITH_ASSIGNEE }>;
 
 // Дробные ключи упорядочены по кодовым единицам, независимо от локали базы.
-const compareRank = (a: { rank: string }, b: { rank: string }): number =>
-  a.rank < b.rank ? -1 : Number(a.rank > b.rank);
+const compareRank = (a: { id: string; rank: string }, b: { id: string; rank: string }): number => {
+  if (a.rank !== b.rank) {
+    return a.rank < b.rank ? -1 : 1;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+};
 
 /** Хранит карточки и восстанавливает доменные подклассы через реестр создателей. */
 @Injectable()
@@ -182,7 +186,15 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
       await this.lockProjectPlacement(tx, projectId);
       const current = await this.readAtVersion(tx, where, expectedVersion);
       validateTransition(current.stage as Stage);
-      return this.writeAtVersion(tx, where, expectedVersion, { stage: toStage, rank });
+      const existing = (
+        await tx.task.findMany({
+          where: { projectId, stage: toStage, id: { not: id } },
+          select: { id: true, rank: true },
+          orderBy: { id: 'asc' },
+        })
+      ).sort(compareRank);
+      const safeRank = this.resolveRestoreRank(existing, rank);
+      return this.writeAtVersion(tx, where, expectedVersion, { stage: toStage, rank: safeRank });
     });
     return this.toTask(row);
   }
@@ -290,6 +302,7 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
       await tx.task.findMany({
         where: { projectId, stage, id: excludeId ? { not: excludeId } : undefined },
         select: { id: true, rank: true },
+        orderBy: { id: 'asc' },
       })
     ).sort(compareRank);
     const beforeIndex = beforeId
@@ -306,7 +319,32 @@ export class TasksRepository implements IRepository<Task, ICreateTaskData, IUpda
 
     // Если между переданными соседями уже добавили карточки, используем ближайшую границу.
     const index = afterId ? afterIndex + 1 : beforeIndex;
-    return generateKeyBetween(ranks[index - 1]?.rank ?? null, ranks[index]?.rank ?? null);
+    const prevRank = ranks[index - 1]?.rank ?? null;
+    const nextRank = ranks[index]?.rank ?? null;
+    if (prevRank !== null && nextRank !== null && prevRank >= nextRank) {
+      const strictlyNext = ranks.slice(index).find((item) => item.rank > prevRank)?.rank ?? null;
+      return generateKeyBetween(prevRank, strictlyNext);
+    }
+    return generateKeyBetween(prevRank, nextRank);
+  }
+
+  private resolveRestoreRank(
+    existing: readonly { id: string; rank: string }[],
+    desiredRank: string,
+  ): string {
+    const collisionIndex = existing.findIndex((item) => item.rank === desiredRank);
+    if (collisionIndex < 0) {
+      return desiredRank;
+    }
+
+    const prevRank = existing[collisionIndex - 1]?.rank ?? null;
+    if (prevRank === null || prevRank < desiredRank) {
+      return generateKeyBetween(prevRank, desiredRank);
+    }
+
+    const strictlyNext =
+      existing.slice(collisionIndex + 1).find((item) => item.rank > desiredRank)?.rank ?? null;
+    return generateKeyBetween(desiredRank, strictlyNext);
   }
 
   private notFound(id: string): NotFoundException {

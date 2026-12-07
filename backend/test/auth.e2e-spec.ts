@@ -62,6 +62,19 @@ describe('Регистрация и вход (US1, FR-001…FR-005)', () => {
     await agent.post('/api/auth/refresh').expect(401);
   });
 
+  it('два одновременных refresh с одним токеном возвращают строго [200, 401]', async () => {
+    const agent = request.agent(app.getHttpServer());
+    const reg = await register(agent, { name: 'A', email: 'a@e.test', password: 'secret123' }).expect(201);
+    const cookies = reg.headers['set-cookie'] as unknown as string[];
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer()).post('/api/auth/refresh').set('Cookie', cookies),
+      request(app.getHttpServer()).post('/api/auth/refresh').set('Cookie', cookies),
+    ]);
+
+    expect([first.status, second.status].sort((a, b) => a - b)).toEqual([200, 401]);
+  });
+
   it('после выхода сессия недействительна', async () => {
     const agent = request.agent(app.getHttpServer());
     const reg = await register(agent, { name: 'A', email: 'a@e.test', password: 'secret123' }).expect(201);

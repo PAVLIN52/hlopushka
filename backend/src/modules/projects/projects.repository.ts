@@ -122,6 +122,12 @@ export class ProjectsRepository implements IRepository<Project, CreateProjectDat
    */
   public async removeMember(projectId: string, userId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
+      // Единый порядок блокировок со StudiosRepository и TasksRepository: Studio → ProjectMember → Task.
+      await tx.$queryRaw`
+        SELECT studio.id FROM "Studio" AS studio
+        JOIN "Project" AS project ON project."studioId" = studio.id
+        WHERE project.id = ${projectId}::uuid FOR KEY SHARE OF studio
+      `;
       const { count } = await tx.projectMember.deleteMany({ where: { projectId, userId } });
       if (count === 0) throw new NotFoundException('Участник не найден', userId, ErrorCodes.MEMBER_NOT_FOUND);
       await tx.task.updateMany({
