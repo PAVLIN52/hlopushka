@@ -69,6 +69,12 @@ enum InboxStatus {
   ARCHIVED
 }
 
+/// Тип одноразового кода привязки Telegram.
+enum TelegramLinkKind {
+  USER
+  STUDIO_CHAT
+}
+
 model User {
   id           String   @id @default(uuid()) @db.Uuid
   name         String   @db.VarChar(100)
@@ -77,8 +83,12 @@ model User {
   /// argon2id; никогда не отдаётся в API.
   passwordHash  String
   /// Криптостойкий токен персональной webcal://-подписки (.ics); никогда не отдаётся другим пользователям.
-  calendarToken String?  @unique @db.VarChar(64)
-  createdAt     DateTime @default(now())
+  calendarToken                String?  @unique @db.VarChar(64)
+  /// Идентификатор привязанного Telegram-аккаунта пользователя.
+  telegramUserId               BigInt?  @unique
+  telegramUsername             String?  @db.VarChar(100)
+  telegramNotificationsEnabled Boolean  @default(true)
+  createdAt                    DateTime @default(now())
 
   sessions            RefreshSession[]
   studioMemberships   StudioMember[]
@@ -90,6 +100,9 @@ model User {
   storageConnections  StudioStorageConnection[] @relation("StorageConnector")
   createdInboxItems   InboxItem[]               @relation("InboxCreator")
   uploadedAttachments Attachment[]              @relation("AttachmentUploader")
+  telegramLinkCodes   TelegramLinkCode[]
+  linkedTelegramChats TelegramChatLink[]        @relation("TelegramChatLinker")
+  telegramDrafts      TelegramPendingDraft[]    @relation("TelegramDraftCreator")
 }
 
 model RefreshSession {
@@ -116,6 +129,9 @@ model Studio {
   projects          Project[]
   storageConnection StudioStorageConnection?
   inboxItems        InboxItem[]
+  telegramLinkCodes TelegramLinkCode[]
+  telegramChats     TelegramChatLink[]
+  telegramDrafts    TelegramPendingDraft[]
 }
 
 /// Сотрудник студии. В студии всегда есть хотя бы один HEAD — проверяет StudiosService.
@@ -299,4 +315,79 @@ model Attachment {
   @@index([projectId, createdAt])
   @@index([taskId])
   @@index([inboxItemId])
+}
+
+/// Одноразовый код привязки личного Telegram-аккаунта или группового чата студии (TTL 15 мин).
+model TelegramLinkCode {
+  id         String           @id @default(uuid()) @db.Uuid
+  code       String           @unique @db.VarChar(32)
+  kind       TelegramLinkKind
+  userId     String           @db.Uuid
+  studioId   String?          @db.Uuid
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime         @default(now())
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  studio Studio? @relation(fields: [studioId], references: [id], onDelete: Cascade)
+
+  @@index([userId, kind])
+  @@index([expiresAt])
+}
+
+/// Привязанный к студии групповой Telegram-чат для команды `/add`.
+model TelegramChatLink {
+  id         String   @id @default(uuid()) @db.Uuid
+  studioId   String   @db.Uuid
+  chatId     BigInt   @unique
+  title      String   @db.VarChar(255)
+  linkedById String   @db.Uuid
+  createdAt  DateTime @default(now())
+
+  studio   Studio @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  linkedBy User   @relation("TelegramChatLinker", fields: [linkedById], references: [id], onDelete: Cascade)
+
+  @@index([studioId])
+}
+
+/// Кольцевой буфер последних 50 сообщений привязанного Telegram-чата (TTL 24 ч) для `/add N`.
+model TelegramMessageBuffer {
+  id               String   @id @default(uuid()) @db.Uuid
+  chatId           BigInt
+  messageId        Int
+  senderName       String   @db.VarChar(200)
+  senderTelegramId BigInt?
+  text             String
+  attachmentsJson  Json?
+  sentAt           DateTime
+  expiresAt        DateTime
+
+  @@unique([chatId, messageId])
+  @@index([chatId, sentAt])
+  @@index([expiresAt])
+}
+
+/// Черновик разобранного ИИ материала до подтверждения кнопкой в Telegram.
+model TelegramPendingDraft {
+  id                 String    @id @default(uuid()) @db.Uuid
+  studioId           String    @db.Uuid
+  chatId             BigInt
+  replyMessageId     Int?
+  createdByUserId    String    @db.Uuid
+  suggestedProjectId String?   @db.Uuid
+  title              String    @db.VarChar(200)
+  summary            String?
+  rawText            String?
+  sender             String?   @db.VarChar(200)
+  suggestedTaskType  TaskType  @default(OTHER)
+  suggestedDeadline  DateTime?
+  filesJson          Json?
+  expiresAt          DateTime
+  createdAt          DateTime  @default(now())
+
+  studio    Studio @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  createdBy User   @relation("TelegramDraftCreator", fields: [createdByUserId], references: [id], onDelete: Cascade)
+
+  @@index([studioId, createdAt])
+  @@index([expiresAt])
 }
