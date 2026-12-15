@@ -47,6 +47,28 @@ enum RsvpStatus {
   DECLINED
 }
 
+/// Провайдер облачного хранилища для вложений и папок проекта.
+enum StorageProvider {
+  GOOGLE_DRIVE
+  LOCAL_DEV
+  EXTERNAL_LINK
+}
+
+/// Источник поступления материала в «Пачку» проекта.
+enum InboxSource {
+  MANUAL
+  TELEGRAM
+  EMAIL
+}
+
+/// Статус обработки материала в «Пачке» проекта.
+enum InboxStatus {
+  NEW
+  FILED
+  CONVERTED
+  ARCHIVED
+}
+
 model User {
   id           String   @id @default(uuid()) @db.Uuid
   name         String   @db.VarChar(100)
@@ -65,6 +87,9 @@ model User {
   authoredTasks       Task[]                    @relation("TaskAuthor")
   createdEvents       ProjectEvent[]            @relation("EventCreator")
   eventParticipations ProjectEventParticipant[]
+  storageConnections  StudioStorageConnection[] @relation("StorageConnector")
+  createdInboxItems   InboxItem[]               @relation("InboxCreator")
+  uploadedAttachments Attachment[]              @relation("AttachmentUploader")
 }
 
 model RefreshSession {
@@ -87,8 +112,10 @@ model Studio {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  members  StudioMember[]
-  projects Project[]
+  members           StudioMember[]
+  projects          Project[]
+  storageConnection StudioStorageConnection?
+  inboxItems        InboxItem[]
 }
 
 /// Сотрудник студии. В студии всегда есть хотя бы один HEAD — проверяет StudiosService.
@@ -114,10 +141,12 @@ model Project {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
-  studio  Studio          @relation(fields: [studioId], references: [id], onDelete: Cascade)
-  members ProjectMember[]
-  tasks   Task[]
-  events  ProjectEvent[]
+  studio      Studio          @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  members     ProjectMember[]
+  tasks       Task[]
+  events      ProjectEvent[]
+  inboxItems  InboxItem[]
+  attachments Attachment[]
 
   @@index([studioId])
 }
@@ -153,9 +182,11 @@ model Task {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
-  project  Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  assignee User?   @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
-  author   User    @relation("TaskAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assignee    User?        @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  author      User         @relation("TaskAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  inboxItems  InboxItem[]
+  attachments Attachment[]
 
   @@index([projectId, stage, rank])
   @@index([projectId, deadline])
@@ -196,4 +227,74 @@ model ProjectEventParticipant {
 
   @@id([eventId, userId])
   @@index([userId])
+}
+
+/// Подключение облачного хранилища студии (Google Диск OAuth2; токены шифруются AES-256-GCM).
+model StudioStorageConnection {
+  id                    String          @id @default(uuid()) @db.Uuid
+  studioId              String          @unique @db.Uuid
+  provider              StorageProvider
+  /// Зашифрованный refresh_token (AES-256-GCM); никогда не отдаётся в API.
+  encryptedRefreshToken String?
+  accountEmail          String?         @db.VarChar(255)
+  rootFolderId          String?         @db.VarChar(255)
+  rootFolderName        String?         @db.VarChar(200)
+  connectedById         String          @db.Uuid
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+
+  studio      Studio @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  connectedBy User   @relation("StorageConnector", fields: [connectedById], references: [id], onDelete: Restrict)
+}
+
+/// Элемент «Пачки» материалов проекта (ручные заметки/файлы, Telegram, почта).
+model InboxItem {
+  id          String      @id @default(uuid()) @db.Uuid
+  studioId    String      @db.Uuid
+  projectId   String?     @db.Uuid
+  source      InboxSource @default(MANUAL)
+  title       String      @db.VarChar(200)
+  summary     String?
+  rawText     String?
+  sender      String?     @db.VarChar(200)
+  externalId  String?     @db.VarChar(255)
+  status      InboxStatus @default(NEW)
+  taskId      String?     @db.Uuid
+  createdById String?     @db.Uuid
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  studio      Studio       @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  project     Project?     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  task        Task?        @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  createdBy   User?        @relation("InboxCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  attachments Attachment[]
+
+  @@index([projectId, status, createdAt])
+  @@index([studioId, createdAt])
+}
+
+/// Вложение проекта, задачи или элемента «Пачки» (метаданные файла в облаке или внешней ссылки).
+model Attachment {
+  id             String          @id @default(uuid()) @db.Uuid
+  projectId      String          @db.Uuid
+  taskId         String?         @db.Uuid
+  inboxItemId    String?         @db.Uuid
+  provider       StorageProvider
+  providerFileId String          @db.VarChar(255)
+  name           String          @db.VarChar(255)
+  mimeType       String          @db.VarChar(150)
+  sizeBytes      BigInt          @default(0)
+  webViewLink    String          @db.VarChar(1000)
+  uploadedById   String          @db.Uuid
+  createdAt      DateTime        @default(now())
+
+  project    Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  task       Task?      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  inboxItem  InboxItem? @relation(fields: [inboxItemId], references: [id], onDelete: SetNull)
+  uploadedBy User       @relation("AttachmentUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([projectId, createdAt])
+  @@index([taskId])
+  @@index([inboxItemId])
 }
