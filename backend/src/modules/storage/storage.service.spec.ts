@@ -40,6 +40,7 @@ function createConfig(withGoogleDrive = true): AppConfig {
     frontendOrigin: 'http://localhost:3000',
     publicApiUrl: 'http://localhost:4000/api',
     storageMaxUploadBytes: 50 * 1024 * 1024,
+    storageMaxResumableUploadBytes: 10240 * 1024 * 1024,
     googleDrive: withGoogleDrive
       ? {
           clientId: 'google-client-id',
