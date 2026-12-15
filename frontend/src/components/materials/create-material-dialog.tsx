@@ -17,7 +17,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 
 import { FormField } from '@/components/auth/form-field';
 import { toFieldErrors } from '@/features/auth/field-errors';
@@ -62,9 +61,6 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
   const uploadAttachment = useUploadAttachment(projectId);
 
   const [title, setTitle] = useState('');
-  const [summary, setSummary] = useState('');
-  const [rawText, setRawText] = useState('');
-  const [sender, setSender] = useState('');
   const [externalUrl, setExternalUrl] = useState('');
   const [externalLinkName, setExternalLinkName] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -110,16 +106,10 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
     if (trimmedTitle.length === 0 || trimmedTitle.length > 200) return;
     if (trimmedUrl.length > 0 && !isValidHttpUrl(trimmedUrl)) return;
 
-    const trimmedSummary = summary.trim();
-    const trimmedRawText = rawText.trim();
-    const trimmedSender = sender.trim();
     const trimmedLinkName = externalLinkName.trim();
 
     const dto: CreateInboxItemDto = {
       title: trimmedTitle,
-      ...(trimmedSummary ? { summary: trimmedSummary } : {}),
-      ...(trimmedRawText ? { rawText: trimmedRawText } : {}),
-      ...(trimmedSender ? { sender: trimmedSender } : {}),
       ...(trimmedUrl ? { externalUrl: trimmedUrl } : {}),
       ...(trimmedUrl && trimmedLinkName ? { externalLinkName: trimmedLinkName } : {}),
     };
@@ -171,47 +161,6 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           error={localTitleError ?? fields.title}
-          disabled={isBusy}
-        />
-
-        <FormField
-          id="material-summary"
-          data-testid="material-summary-input"
-          label="Краткая суть"
-          placeholder="Короткое резюме для списка материалов"
-          maxLength={1000}
-          value={summary}
-          onChange={(event) => setSummary(event.target.value)}
-          error={fields.summary}
-          disabled={isBusy}
-        />
-
-        <div className="grid gap-1.5">
-          <Label htmlFor="material-raw-text">Подробный текст / комментарий</Label>
-          <Textarea
-            id="material-raw-text"
-            name="rawText"
-            data-testid="material-raw-text-input"
-            placeholder="Полный текст сообщения, таймкоды, заметки со съёмки"
-            rows={3}
-            maxLength={10000}
-            value={rawText}
-            onChange={(event) => setRawText(event.target.value)}
-            aria-invalid={Boolean(fields.rawText)}
-            disabled={isBusy}
-          />
-          {fields.rawText && <p className="text-sm text-destructive">{fields.rawText}</p>}
-        </div>
-
-        <FormField
-          id="material-sender"
-          data-testid="material-sender-input"
-          label="Отправитель / источник"
-          placeholder="Например, Алексей (клиент) или Telegram-чат"
-          maxLength={200}
-          value={sender}
-          onChange={(event) => setSender(event.target.value)}
-          error={fields.sender}
           disabled={isBusy}
         />
 
