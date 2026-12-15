@@ -128,6 +128,8 @@ export function TaskDialog({
   initialStage,
   canManageTasks,
 }: TaskDialogProps) {
+  const [isUploadingAttachments, setIsUploadingAttachments] = useState(false);
+
   const isReadOnly = !canManageTasks && mode === 'edit' && Boolean(task);
   const canRenderForm = canManageTasks && (mode === 'create' || Boolean(task));
   const formKey = `${mode}-${task?.id ?? 'new'}-${initialStage ?? Stage.TODO}-${canManageTasks ? 'edit' : 'view'}`;
@@ -138,8 +140,19 @@ export function TaskDialog({
   );
   const taskAttachments = attachmentsQuery.data ?? [];
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && isUploadingAttachments) {
+      toast.warning('Дождитесь окончания загрузки файлов или отмените загрузку');
+      return;
+    }
+    if (!nextOpen) {
+      setIsUploadingAttachments(false);
+    }
+    onOpenChange(nextOpen);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         data-testid={isReadOnly ? 'task-dialog-readonly' : 'task-dialog-editor'}
         className="max-h-[90vh] overflow-y-auto sm:max-w-lg"
@@ -150,6 +163,7 @@ export function TaskDialog({
             task={task}
             attachments={taskAttachments}
             isAttachmentsLoading={attachmentsQuery.isLoading}
+            onUploadingChange={setIsUploadingAttachments}
           />
         )}
         {open && canRenderForm && (
@@ -163,7 +177,8 @@ export function TaskDialog({
             canManageTasks={canManageTasks}
             attachments={taskAttachments}
             isAttachmentsLoading={attachmentsQuery.isLoading}
-            onClose={() => onOpenChange(false)}
+            onUploadingChange={setIsUploadingAttachments}
+            onClose={() => handleOpenChange(false)}
           />
         )}
       </DialogContent>
@@ -178,12 +193,14 @@ function TaskAttachmentsSection({
   attachments,
   canEdit,
   isLoading,
+  onUploadingChange,
 }: {
   projectId: string;
   taskId: string;
   attachments: AttachmentDto[];
   canEdit: boolean;
   isLoading: boolean;
+  onUploadingChange?: (isUploading: boolean) => void;
 }) {
   return (
     <div data-testid="task-attachments-section" className="grid gap-2.5 border-t pt-4">
@@ -207,6 +224,7 @@ function TaskAttachmentsSection({
         canUpload={true}
         canDelete={canEdit}
         compact
+        onUploadingChange={onUploadingChange}
       />
     </div>
   );
@@ -218,11 +236,13 @@ function TaskReadOnlyContent({
   task,
   attachments,
   isAttachmentsLoading,
+  onUploadingChange,
 }: {
   projectId: string;
   task: TaskDto;
   attachments: AttachmentDto[];
   isAttachmentsLoading: boolean;
+  onUploadingChange: (isUploading: boolean) => void;
 }) {
   return (
     <>
@@ -285,6 +305,7 @@ function TaskReadOnlyContent({
           attachments={attachments}
           canEdit={false}
           isLoading={isAttachmentsLoading}
+          onUploadingChange={onUploadingChange}
         />
       </div>
 
@@ -304,6 +325,7 @@ interface TaskFormContentProps {
   canManageTasks: boolean;
   attachments: AttachmentDto[];
   isAttachmentsLoading: boolean;
+  onUploadingChange: (isUploading: boolean) => void;
   onClose: () => void;
 }
 
@@ -317,6 +339,7 @@ function TaskFormContent({
   canManageTasks,
   attachments,
   isAttachmentsLoading,
+  onUploadingChange,
   onClose,
 }: TaskFormContentProps) {
   const queryClient = useQueryClient();
@@ -673,6 +696,7 @@ function TaskFormContent({
             attachments={attachments}
             canEdit={canManageTasks}
             isLoading={isAttachmentsLoading}
+            onUploadingChange={onUploadingChange}
           />
         )}
 
