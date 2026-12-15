@@ -12,6 +12,6 @@ export class EditingTaskCreator extends TaskCreator<Task, ITaskData> {
   }
 
   protected defaultStage(): Stage {
-    return Stage.EDITING;
+    return Stage.TODO;
   }
 }

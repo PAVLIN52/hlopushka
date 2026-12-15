@@ -10,5 +10,5 @@ export interface ITaskLike {
 
 /** Проверяет, истёк ли срок незавершённой задачи на указанный момент. */
 export function isTaskOverdue(task: Pick<ITaskLike, 'stage' | 'deadline'>, now: Date): boolean {
-  return task.stage !== Stage.DELIVERY && task.deadline !== null && task.deadline < now;
+  return task.stage !== Stage.DONE && task.deadline !== null && task.deadline < now;
 }

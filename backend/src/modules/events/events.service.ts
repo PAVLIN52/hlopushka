@@ -281,7 +281,7 @@ export class EventsService {
       type: task.type,
       priority: task.priority,
       deadline: task.deadline.toISOString(),
-      isOverdue: task.deadline.getTime() < nowMs && task.stage !== Stage.DELIVERY,
+      isOverdue: task.deadline.getTime() < nowMs && task.stage !== Stage.DONE,
       assignee: task.assignee,
     }));
 

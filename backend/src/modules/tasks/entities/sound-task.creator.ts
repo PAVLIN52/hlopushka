@@ -12,6 +12,6 @@ export class SoundTaskCreator extends TaskCreator<Task, ITaskData> {
   }
 
   protected defaultStage(): Stage {
-    return Stage.SOUND;
+    return Stage.TODO;
   }
 }

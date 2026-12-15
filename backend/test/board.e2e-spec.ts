@@ -15,21 +15,22 @@ import {
   TestUser,
 } from './helpers/test-app';
 
-const FORBIDDEN_DELIVERY_SOURCES: ReadonlySet<Stage> = new Set([
-  Stage.PREPRODUCTION,
-  Stage.SHOOTING,
-  Stage.EDITING,
-]);
+const FORBIDDEN_TRANSITIONS: Readonly<Record<Stage, ReadonlySet<Stage>>> = {
+  [Stage.TODO]: new Set([Stage.DONE, Stage.REVISIONS]),
+  [Stage.IN_PROGRESS]: new Set(),
+  [Stage.DONE]: new Set([Stage.TODO]),
+  [Stage.REVISIONS]: new Set(),
+};
 
 function isForbiddenTransition(from: Stage, to: Stage): boolean {
-  return to === Stage.DELIVERY && FORBIDDEN_DELIVERY_SOURCES.has(from);
+  return FORBIDDEN_TRANSITIONS[from].has(to);
 }
 
 function expectedAllowedTransitions(from: Stage): Stage[] {
   return STAGE_ORDER.filter((stage) => stage !== from && !isForbiddenTransition(from, stage));
 }
 
-describe('Доска, переходы 6×6, конфликты версий и доступ посторонних (T095, T096)', () => {
+describe('Доска, переходы 4×4, конфликты версий и доступ посторонних (T095, T096)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
 
@@ -54,7 +55,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
     return response.body.task as TaskDto;
   }
 
-  describe('Полная матрица переходов 6×6 через REST API (FR-013)', () => {
+  describe('Полная матрица переходов 4×4 через REST API (FR-013)', () => {
     let head: TestUser;
     let studioId: string;
     let projectId: string;
@@ -66,7 +67,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
       projectId = await createProject(head, studioId, { title: 'Переходы' });
     });
 
-    it.each(STAGE_ORDER)('проверяет все 6 переходов из этапа %s', async (from) => {
+    it.each(STAGE_ORDER)('проверяет все 4 перехода из этапа %s', async (from) => {
       let forbiddenCount = 0;
       let allowedCount = 0;
 
@@ -113,7 +114,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
         }
       }
 
-      const expectedForbidden = FORBIDDEN_DELIVERY_SOURCES.has(from) ? 1 : 0;
+      const expectedForbidden = FORBIDDEN_TRANSITIONS[from].size;
       expect(forbiddenCount).toBe(expectedForbidden);
       expect(allowedCount).toBe(STAGE_ORDER.length - expectedForbidden);
     });
@@ -144,26 +145,26 @@ describe('Доска, переходы 6×6, конфликты версий и 
     it('отклоняет undo с 409 TASK_VERSION_CONFLICT после чужого move и удаляет команду из истории', async () => {
       const keepTask = await createTask(head, projectId, {
         title: 'Незатронутая задача',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.TODO,
       });
       const conflictTask = await createTask(head, projectId, {
         title: 'Конфликтная задача',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.TODO,
       });
 
       await member.agent
         .post(`/api/projects/${projectId}/tasks/${keepTask.id}/move`)
-        .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+        .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
         .expect(200);
       await member.agent
         .post(`/api/projects/${projectId}/tasks/${conflictTask.id}/move`)
-        .send({ expectedVersion: 0, toStage: Stage.EDITING })
+        .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
         .expect(200);
 
       // Другой пользователь переносит задачу между move и undo первого пользователя.
       await head.agent
         .post(`/api/projects/${projectId}/tasks/${conflictTask.id}/move`)
-        .send({ expectedVersion: 1, toStage: Stage.COLOR })
+        .send({ expectedVersion: 1, toStage: Stage.DONE })
         .expect(200);
 
       const conflictUndo = await member.agent
@@ -174,7 +175,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
       const conflictPersisted = await prisma.task.findUniqueOrThrow({
         where: { id: conflictTask.id },
       });
-      expect(conflictPersisted.stage).toBe(Stage.COLOR);
+      expect(conflictPersisted.stage).toBe(Stage.DONE);
       expect(conflictPersisted.version).toBe(2);
 
       // Сломанная команда удалена: следующий undo сразу откатывает предыдущий перенос.
@@ -182,7 +183,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
         .post(`/api/projects/${projectId}/board/undo`)
         .expect(200);
       expect(nextUndo.body).toMatchObject({
-        task: { id: keepTask.id, stage: Stage.PREPRODUCTION, version: 2 },
+        task: { id: keepTask.id, stage: Stage.TODO, version: 2 },
         history: { canUndo: false, canRedo: true },
       });
 
@@ -195,28 +196,28 @@ describe('Доска, переходы 6×6, конфликты версий и 
     it('отклоняет redo после чужих PATCH (409) и DELETE (404) и удаляет сломанные команды из стека повтора', async () => {
       const patchedTask = await createTask(head, projectId, {
         title: 'Задача для PATCH',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.IN_PROGRESS,
       });
       const deletedTask = await createTask(head, projectId, {
         title: 'Задача для DELETE',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.IN_PROGRESS,
       });
       const validTask = await createTask(head, projectId, {
         title: 'Целая задача',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.IN_PROGRESS,
       });
 
       await member.agent
         .post(`/api/projects/${projectId}/tasks/${patchedTask.id}/move`)
-        .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+        .send({ expectedVersion: 0, toStage: Stage.TODO })
         .expect(200);
       await member.agent
         .post(`/api/projects/${projectId}/tasks/${deletedTask.id}/move`)
-        .send({ expectedVersion: 0, toStage: Stage.EDITING })
+        .send({ expectedVersion: 0, toStage: Stage.DONE })
         .expect(200);
       await member.agent
         .post(`/api/projects/${projectId}/tasks/${validTask.id}/move`)
-        .send({ expectedVersion: 0, toStage: Stage.COLOR })
+        .send({ expectedVersion: 0, toStage: Stage.REVISIONS })
         .expect(200);
 
       // Откатываем все три переноса, чтобы заполнить стек повтора: [patchedTask, deletedTask, validTask].
@@ -241,7 +242,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
       const patchedPersisted = await prisma.task.findUniqueOrThrow({
         where: { id: patchedTask.id },
       });
-      expect(patchedPersisted.stage).toBe(Stage.PREPRODUCTION);
+      expect(patchedPersisted.stage).toBe(Stage.IN_PROGRESS);
       expect(patchedPersisted.version).toBe(3);
       expect(patchedPersisted.title).toBe('Обновлена руководителем');
 
@@ -256,7 +257,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
         .post(`/api/projects/${projectId}/board/redo`)
         .expect(200);
       expect(validRedo.body).toMatchObject({
-        task: { id: validTask.id, stage: Stage.COLOR, version: 3 },
+        task: { id: validTask.id, stage: Stage.REVISIONS, version: 3 },
         history: { canUndo: true, canRedo: false },
       });
 
@@ -269,7 +270,7 @@ describe('Доска, переходы 6×6, конфликты версий и 
     it('при одновременном PATCH одной версии возвращает 200 и 409 TASK_VERSION_CONFLICT', async () => {
       const task = await createTask(head, projectId, {
         title: 'Исходное название',
-        stage: Stage.PREPRODUCTION,
+        stage: Stage.TODO,
       });
 
       const [firstRes, secondRes] = await Promise.all([
@@ -298,15 +299,15 @@ describe('Доска, переходы 6×6, конфликты версий и 
     });
 
     it('undo в колонку с занятым рангом избегает коллизии и позволяет вставить задачу между ними (200 OK)', async () => {
-      const t1 = await createTask(head, projectId, { title: 'T1', stage: Stage.EDITING });
+      const t1 = await createTask(head, projectId, { title: 'T1', stage: Stage.IN_PROGRESS });
       expect(t1.rank).toBe('a0');
 
       await head.agent
         .post(`/api/projects/${projectId}/tasks/${t1.id}/move`)
-        .send({ expectedVersion: t1.version, toStage: Stage.SHOOTING })
+        .send({ expectedVersion: t1.version, toStage: Stage.REVISIONS })
         .expect(200);
 
-      const t2 = await createTask(head, projectId, { title: 'T2', stage: Stage.EDITING });
+      const t2 = await createTask(head, projectId, { title: 'T2', stage: Stage.IN_PROGRESS });
       expect(t2.rank).toBe('a0');
 
       const undoneT1 = await head.agent
@@ -314,17 +315,17 @@ describe('Доска, переходы 6×6, конфликты версий и 
         .expect(200);
       const restoredT1 = undoneT1.body.task as TaskDto;
       expect(restoredT1.id).toBe(t1.id);
-      expect(restoredT1.stage).toBe(Stage.EDITING);
+      expect(restoredT1.stage).toBe(Stage.IN_PROGRESS);
       expect(restoredT1.rank).not.toBe(t2.rank);
 
-      const t3 = await createTask(head, projectId, { title: 'T3', stage: Stage.PREPRODUCTION });
+      const t3 = await createTask(head, projectId, { title: 'T3', stage: Stage.TODO });
       const [first, second] = restoredT1.rank < t2.rank ? [restoredT1, t2] : [t2, restoredT1];
 
       const movedT3 = await head.agent
         .post(`/api/projects/${projectId}/tasks/${t3.id}/move`)
         .send({
           expectedVersion: t3.version,
-          toStage: Stage.EDITING,
+          toStage: Stage.IN_PROGRESS,
           afterId: first.id,
           beforeId: second.id,
         })

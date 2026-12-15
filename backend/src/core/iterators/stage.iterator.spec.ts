@@ -14,16 +14,16 @@ describe('StageIterator', () => {
   });
 
   it('сбрасывает позицию и различает конец и начало обхода', () => {
-    const iterator = new StageIterator(Stage.SOUND, 'forward');
-    expect(iterator.next()).toBe(Stage.SOUND);
+    const iterator = new StageIterator(Stage.DONE, 'forward');
+    expect(iterator.next()).toBe(Stage.DONE);
     expect(iterator.hasNext()).toBe(true);
-    expect(iterator.next()).toBe(Stage.DELIVERY);
+    expect(iterator.next()).toBe(Stage.REVISIONS);
     expect(iterator.hasNext()).toBe(false);
     expect(() => iterator.next()).toThrow(
       expect.objectContaining({ code: ErrorCodes.ITERATOR_EXHAUSTED }),
     );
 
     iterator.reset();
-    expect([...iterator]).toEqual([Stage.SOUND, Stage.DELIVERY]);
+    expect([...iterator]).toEqual([Stage.DONE, Stage.REVISIONS]);
   });
 });
