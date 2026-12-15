@@ -4,8 +4,11 @@ import {
   Archive,
   ArchiveRestore,
   ArrowRight,
+  CheckCircle2,
   Clock,
+  Cloud,
   FolderOpen,
+  HardDrive,
   Inbox,
   KanbanSquare,
   Plus,
@@ -43,6 +46,7 @@ import {
   useProjectInbox,
   useUpdateInboxItem,
 } from '@/features/materials/use-inbox';
+import { useStudioStorageStatus } from '@/features/materials/use-storage';
 import { usePermissions } from '@/features/projects/use-permissions';
 import { useProjectMembers } from '@/features/projects/use-project-members';
 import { useProject } from '@/features/projects/use-projects';
@@ -104,6 +108,7 @@ export default function ProjectMaterialsPage() {
     statusFilter === 'ALL' ? undefined : statusFilter,
   );
   const attachmentsQuery = useProjectAttachments(enabledProjectId);
+  const storageQuery = useStudioStorageStatus(projectQuery.data?.studioId);
 
   const updateInboxItem = useUpdateInboxItem(projectId);
   const deleteInboxItem = useDeleteInboxItem(projectId);
@@ -157,6 +162,50 @@ export default function ProjectMaterialsPage() {
             Добавить материал
           </Button>
         </div>
+
+        {storageQuery.data && (
+          <div
+            data-testid="materials-storage-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3.5 py-2.5 text-sm"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {storageQuery.data.connected ? (
+                <>
+                  <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className="font-medium text-foreground">Google Диск подключён</span>
+                  {storageQuery.data.accountEmail && (
+                    <span className="text-muted-foreground">
+                      ({storageQuery.data.accountEmail})
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <HardDrive className="size-4 shrink-0 text-muted-foreground" />
+                  <span className="font-medium text-foreground">
+                    Хранилище: локальный режим
+                  </span>
+                  <span className="text-muted-foreground">
+                    — файлы сохраняются локально, пока не подключён Google Диск студии.
+                  </span>
+                </>
+              )}
+            </div>
+            {canManage && (
+              <Link
+                href={`/studios/${project.studioId}/integrations`}
+                className={buttonVariants({
+                  variant: storageQuery.data.connected ? 'ghost' : 'outline',
+                  size: 'sm',
+                })}
+              >
+                <Cloud className="size-3.5" />
+                {storageQuery.data.connected ? 'Настройки диска' : 'Подключить Google Диск'}
+                <ArrowRight className="size-3.5" />
+              </Link>
+            )}
+          </div>
+        )}
 
         <div
           role="group"
