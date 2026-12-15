@@ -282,8 +282,10 @@ model Attachment {
   inboxItemId    String?         @db.Uuid
   provider       StorageProvider
   providerFileId String          @db.VarChar(255)
-  name           String          @db.VarChar(255)
-  mimeType       String          @db.VarChar(150)
+  name              String          @db.VarChar(255)
+  relativePath      String?         @db.VarChar(500)
+  folderWebViewLink String?         @db.VarChar(1000)
+  mimeType          String          @db.VarChar(150)
   sizeBytes      BigInt          @default(0)
   webViewLink    String          @db.VarChar(1000)
   uploadedById   String          @db.Uuid
