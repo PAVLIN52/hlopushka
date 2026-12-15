@@ -1,10 +1,12 @@
 import { Module } from '@nestjs/common';
 
 import { ConfigModule } from '@/config/config.module';
+import { AiInfraModule } from '@/infrastructure/ai/ai-infra.module';
 import { MailModule } from '@/infrastructure/mail/mail.module';
 import { PrismaModule } from '@/infrastructure/prisma/prisma.module';
 import { RealtimeModule } from '@/infrastructure/realtime/realtime.module';
 import { StorageInfraModule } from '@/infrastructure/storage/storage-infra.module';
+import { TelegramInfraModule } from '@/infrastructure/telegram/telegram-infra.module';
 
 import { AttachmentsModule } from '@/modules/attachments/attachments.module';
 import { AuthModule } from '@/modules/auth/auth.module';
@@ -16,6 +18,7 @@ import { ProjectsModule } from '@/modules/projects/projects.module';
 import { StorageModule } from '@/modules/storage/storage.module';
 import { StudiosModule } from '@/modules/studios/studios.module';
 import { TasksModule } from '@/modules/tasks/tasks.module';
+import { TelegramModule } from '@/modules/telegram/telegram.module';
 import { UsersModule } from '@/modules/users/users.module';
 
 /** Корневой модуль. Модули предметной области подключаются по мере реализации историй. */
@@ -25,6 +28,8 @@ import { UsersModule } from '@/modules/users/users.module';
     PrismaModule,
     MailModule,
     StorageInfraModule,
+    AiInfraModule,
+    TelegramInfraModule,
     UsersModule,
     AuthModule,
     StudiosModule,
@@ -36,6 +41,7 @@ import { UsersModule } from '@/modules/users/users.module';
     StorageModule,
     InboxModule,
     AttachmentsModule,
+    TelegramModule,
     RealtimeModule,
   ],
 })
