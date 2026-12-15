@@ -138,8 +138,8 @@ export default function ProjectBoardPage() {
       />
 
       {boardQuery.isPending ? (
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-          {[0, 1, 2, 3, 4, 5].map((column) => (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+          {[0, 1, 2, 3].map((column) => (
             <div key={column} className="space-y-3 rounded-xl border bg-background p-3">
               <div className="h-5 w-24 animate-pulse rounded-md bg-muted" />
               <div className="h-24 animate-pulse rounded-lg bg-muted" />

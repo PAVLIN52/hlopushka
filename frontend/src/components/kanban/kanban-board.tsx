@@ -51,12 +51,10 @@ function buildColumnsRecord(board: BoardDto): Record<Stage, TaskDto[]> {
   );
 
   return {
-    [Stage.PREPRODUCTION]: byStage.get(Stage.PREPRODUCTION) ?? [],
-    [Stage.SHOOTING]: byStage.get(Stage.SHOOTING) ?? [],
-    [Stage.EDITING]: byStage.get(Stage.EDITING) ?? [],
-    [Stage.COLOR]: byStage.get(Stage.COLOR) ?? [],
-    [Stage.SOUND]: byStage.get(Stage.SOUND) ?? [],
-    [Stage.DELIVERY]: byStage.get(Stage.DELIVERY) ?? [],
+    [Stage.TODO]: byStage.get(Stage.TODO) ?? [],
+    [Stage.IN_PROGRESS]: byStage.get(Stage.IN_PROGRESS) ?? [],
+    [Stage.DONE]: byStage.get(Stage.DONE) ?? [],
+    [Stage.REVISIONS]: byStage.get(Stage.REVISIONS) ?? [],
   };
 }
 
@@ -71,7 +69,7 @@ function findTaskLocation(columns: Record<Stage, TaskDto[]>, taskId: string): Ta
   return null;
 }
 
-/** Горизонтальная канбан-доска с шестью этапами в фиксированном порядке `STAGE_ORDER` и drag-and-drop. */
+/** Адаптивная канбан-доска с четырьмя этапами в фиксированном порядке `STAGE_ORDER` и drag-and-drop. */
 export function KanbanBoard({
   board,
   canManageTasks,
@@ -243,8 +241,8 @@ export function KanbanBoard({
       onDragCancel={handleDragCancel}
       onDragEnd={handleDragEnd}
     >
-      <div className="overflow-x-auto pb-4" aria-label="Канбан-доска проекта">
-        <div className="flex min-w-max items-start gap-4">
+      <div className="pb-4" aria-label="Канбан-доска проекта">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
           {STAGE_ORDER.map((stage) => (
             <KanbanColumn
               key={stage}

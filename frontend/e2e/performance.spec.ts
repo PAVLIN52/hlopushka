@@ -125,7 +125,7 @@ test.describe.serial('Performance benchmarks (T100)', () => {
     await openProjectBoard(page, PROJECT_TITLES.clip);
 
     const initialCard = page
-      .getByTestId('kanban-column-PREPRODUCTION')
+      .getByTestId('kanban-column-TODO')
       .locator('[data-testid^="task-card-"]')
       .filter({ hasText: 'Найти локацию для съёмки' })
       .first();
@@ -149,8 +149,8 @@ test.describe.serial('Performance benchmarks (T100)', () => {
 
     try {
       for (let i = 0; i < 20; i += 1) {
-        const sourceStage = i % 2 === 0 ? 'PREPRODUCTION' : 'SHOOTING';
-        const targetStage = i % 2 === 0 ? 'SHOOTING' : 'PREPRODUCTION';
+        const sourceStage = i % 2 === 0 ? 'TODO' : 'IN_PROGRESS';
+        const targetStage = i % 2 === 0 ? 'IN_PROGRESS' : 'TODO';
 
         const card = page.getByTestId(`kanban-column-${sourceStage}`).getByTestId(taskTestId);
         const moveResponsePromise = page.waitForResponse(

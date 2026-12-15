@@ -7,11 +7,11 @@ import { toast } from 'sonner';
 
 import {
   Priority,
+  Stage,
   STAGE_LABELS,
   STAGE_ORDER,
   TaskType,
   type CreateTaskDto,
-  type Stage,
   type TaskDto,
   type UpdateTaskDto,
 } from '@hlopushka/shared';
@@ -59,9 +59,6 @@ export interface TaskDialogProps {
 }
 
 const UNASSIGNED_VALUE = '__unassigned__';
-const DEFAULT_STAGE_VALUE = '__default__';
-
-type StageSelectValue = Stage | typeof DEFAULT_STAGE_VALUE;
 
 const TASK_TYPE_ORDER: readonly TaskType[] = [
   TaskType.SHOOTING,
@@ -130,7 +127,7 @@ export function TaskDialog({
 }: TaskDialogProps) {
   const isReadOnly = !canManageTasks && mode === 'edit' && Boolean(task);
   const canRenderForm = canManageTasks && (mode === 'create' || Boolean(task));
-  const formKey = `${mode}-${task?.id ?? 'new'}-${canManageTasks ? 'edit' : 'view'}`;
+  const formKey = `${mode}-${task?.id ?? 'new'}-${initialStage ?? Stage.TODO}-${canManageTasks ? 'edit' : 'view'}`;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -254,7 +251,7 @@ function TaskFormContent({
 
   const [title, setTitle] = useState(isEdit && task ? task.title : '');
   const [type, setType] = useState<TaskType>(isEdit && task ? task.type : TaskType.SHOOTING);
-  const [stage, setStage] = useState<StageSelectValue>(initialStage ?? DEFAULT_STAGE_VALUE);
+  const [stage, setStage] = useState<Stage>(initialStage ?? Stage.TODO);
   const [priority, setPriority] = useState<Priority>(
     isEdit && task ? task.priority : Priority.MEDIUM,
   );
@@ -280,8 +277,7 @@ function TaskFormContent({
     return 'Не назначен';
   }, [assigneeId, members, task]);
 
-  const stageLabel =
-    stage === DEFAULT_STAGE_VALUE ? 'По умолчанию для типа' : STAGE_LABELS[stage];
+  const stageLabel = STAGE_LABELS[stage];
 
   const trimmedTitle = title.trim();
   const localTitleError =
@@ -351,8 +347,8 @@ function TaskFormContent({
     const dto: CreateTaskDto = {
       title: trimmedTitle,
       type,
+      stage,
       priority,
-      ...(stage !== DEFAULT_STAGE_VALUE ? { stage } : {}),
       ...(assigneeId !== UNASSIGNED_VALUE ? { assigneeId } : {}),
       ...(isoDeadline ? { deadline: isoDeadline } : {}),
       ...(trimmedDescription ? { description: trimmedDescription } : {}),
@@ -480,7 +476,7 @@ function TaskFormContent({
         {!isEdit && (
           <div className="grid gap-1.5">
             <Label htmlFor="task-stage">Начальный этап</Label>
-            <Select<StageSelectValue>
+            <Select<Stage>
               value={stage}
               onValueChange={(nextValue) => {
                 if (nextValue) setStage(nextValue);
@@ -494,7 +490,6 @@ function TaskFormContent({
                 <SelectValue>{stageLabel}</SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={DEFAULT_STAGE_VALUE}>По умолчанию для типа</SelectItem>
                 {STAGE_ORDER.map((itemStage) => (
                   <SelectItem key={itemStage} value={itemStage}>
                     {STAGE_LABELS[itemStage]}

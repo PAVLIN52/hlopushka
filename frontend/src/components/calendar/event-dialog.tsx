@@ -395,9 +395,18 @@ function EventFormContent({
   );
   const [location, setLocation] = useState(event?.location ?? '');
   const [description, setDescription] = useState(event?.description ?? '');
-  const [selectedParticipantIds, setSelectedParticipantIds] = useState<string[]>(() =>
-    event ? event.participants.map((participant) => participant.userId) : [],
-  );
+  const defaultParticipantIds = useMemo(() => {
+    if (event) {
+      return event.participants.map((participant) => participant.userId);
+    }
+    if (currentUserId && members.some((member) => member.user.id === currentUserId)) {
+      return [currentUserId];
+    }
+    return [];
+  }, [currentUserId, event, members]);
+
+  const [customParticipantIds, setCustomParticipantIds] = useState<string[] | null>(null);
+  const selectedParticipantIds = customParticipantIds ?? defaultParticipantIds;
   const [touched, setTouched] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [myStatusOverride, setMyStatusOverride] = useState<RsvpStatus | null>(null);
@@ -469,9 +478,10 @@ function EventFormContent({
   const isBusy = isSaving || deleteEvent.isPending;
 
   const toggleParticipant = (userId: string) => {
-    setSelectedParticipantIds((prev) =>
-      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId],
-    );
+    setCustomParticipantIds((prev) => {
+      const base = prev ?? defaultParticipantIds;
+      return base.includes(userId) ? base.filter((id) => id !== userId) : [...base, userId];
+    });
   };
 
   const handleStartDateChange = (nextDate: string) => {
