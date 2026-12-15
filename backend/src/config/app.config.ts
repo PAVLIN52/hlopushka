@@ -27,6 +27,7 @@ export interface AppConfig {
   frontendOrigin: string;
   publicApiUrl: string;
   storageMaxUploadBytes: number;
+  storageMaxResumableUploadBytes: number;
   googleDrive: IGoogleDriveConfig | null;
   smtp: ISmtpConfig | null;
   isProduction: boolean;
@@ -37,6 +38,7 @@ const DEFAULT_PORT = 4000;
 const DEFAULT_SMTP_PORT = 587;
 const DEFAULT_SMTP_FROM = 'Хлопушка <noreply@hlopushka.local>';
 const DEFAULT_STORAGE_MAX_UPLOAD_MB = 50;
+const DEFAULT_STORAGE_MAX_RESUMABLE_UPLOAD_MB = 10240;
 const BYTES_PER_MIB = 1024 * 1024;
 
 /** Разбирает необязательную конфигурацию Google Drive OAuth2; при неполных данных возвращает `null`. */
@@ -69,6 +71,20 @@ function parseStorageMaxUploadBytes(env: NodeJS.ProcessEnv): number {
     );
   }
   return Math.max(1, maxUploadMb) * BYTES_PER_MIB;
+}
+
+/** Разбирает ограничение размера файла для прямой resumable-загрузки в байтах (по умолчанию 10 ГБ). */
+function parseStorageMaxResumableUploadBytes(env: NodeJS.ProcessEnv): number {
+  const rawMaxMb = env.STORAGE_MAX_RESUMABLE_UPLOAD_MB?.trim();
+  const maxMb = rawMaxMb ? Number(rawMaxMb) : DEFAULT_STORAGE_MAX_RESUMABLE_UPLOAD_MB;
+  if (!Number.isFinite(maxMb)) {
+    throw new ValidationException(
+      'STORAGE_MAX_RESUMABLE_UPLOAD_MB должен быть конечным числом',
+      'STORAGE_MAX_RESUMABLE_UPLOAD_MB',
+      ErrorCodes.VALIDATION,
+    );
+  }
+  return Math.max(1, maxMb) * BYTES_PER_MIB;
 }
 
 /** Разбирает необязательную конфигурацию SMTP; при пустом `SMTP_HOST` возвращает `null`. */
@@ -154,6 +170,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     frontendOrigin: env.FRONTEND_ORIGIN ?? 'http://localhost:3000',
     publicApiUrl,
     storageMaxUploadBytes: parseStorageMaxUploadBytes(env),
+    storageMaxResumableUploadBytes: parseStorageMaxResumableUploadBytes(env),
     googleDrive: parseGoogleDriveConfig(env, publicApiUrl),
     smtp: parseSmtpConfig(env),
     isProduction: env.NODE_ENV === 'production',

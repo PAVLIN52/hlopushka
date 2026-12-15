@@ -1,3 +1,5 @@
+import type { Readable } from 'node:stream';
+
 import { StorageProvider, StudioRole } from '@hlopushka/shared';
 
 import {
@@ -12,6 +14,7 @@ import {
   GoogleDriveStorageProvider,
   IDevStoredFile,
   IGoogleOAuthExchangeResult,
+  ILocalDevChunkResult,
   LocalDevStorageProvider,
   TokenCipher,
 } from '@/infrastructure/storage';
@@ -40,6 +43,7 @@ function createConfig(withGoogleDrive = true): AppConfig {
     frontendOrigin: 'http://localhost:3000',
     publicApiUrl: 'http://localhost:4000/api',
     storageMaxUploadBytes: 50 * 1024 * 1024,
+    storageMaxResumableUploadBytes: 10240 * 1024 * 1024,
     googleDrive: withGoogleDrive
       ? {
           clientId: 'google-client-id',
@@ -139,6 +143,16 @@ class FakeLocalDevProvider {
   public invalidatedStudios: string[] = [];
   public readonly files = new Map<string, IDevStoredFile>();
   public readCalls: string[] = [];
+  public chunkCalls: Array<{
+    providerSessionId: string;
+    source: Readable | Buffer;
+    contentRange?: string;
+  }> = [];
+  public nextChunkResult: ILocalDevChunkResult = {
+    completed: false,
+    receivedBytes: 5,
+    totalBytes: 10,
+  };
 
   public invalidateStudioCache(studioId: string): void {
     this.invalidatedStudios.push(studioId);
@@ -151,6 +165,15 @@ class FakeLocalDevProvider {
       throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
     }
     return file;
+  }
+
+  public async writeResumableChunk(
+    providerSessionId: string,
+    source: Readable | Buffer,
+    contentRange?: string,
+  ): Promise<ILocalDevChunkResult> {
+    this.chunkCalls.push({ providerSessionId, source, contentRange });
+    return this.nextChunkResult;
   }
 }
 
@@ -434,6 +457,38 @@ describe('StorageService — подключение Google Диска, резо�
         code: ErrorCodes.ATTACHMENT_NOT_FOUND,
         value: FILE_ID,
       });
+    });
+  });
+
+  describe('writeDevUploadChunk', () => {
+    it('делегирует запись чанка в LocalDevStorageProvider.writeResumableChunk', async () => {
+      const payload = Buffer.from('chunk-bytes', 'utf8');
+      localDev.nextChunkResult = {
+        completed: true,
+        receivedBytes: payload.length,
+        totalBytes: payload.length,
+        providerFileId: FILE_ID,
+      };
+
+      const result = await service.writeDevUploadChunk(
+        'session-123',
+        payload,
+        `bytes 0-${payload.length - 1}/${payload.length}`,
+      );
+
+      expect(result).toEqual({
+        completed: true,
+        receivedBytes: payload.length,
+        totalBytes: payload.length,
+        providerFileId: FILE_ID,
+      });
+      expect(localDev.chunkCalls).toEqual([
+        {
+          providerSessionId: 'session-123',
+          source: payload,
+          contentRange: `bytes 0-${payload.length - 1}/${payload.length}`,
+        },
+      ]);
     });
   });
 });

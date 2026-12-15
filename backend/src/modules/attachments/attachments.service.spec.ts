@@ -5,11 +5,15 @@ import { AppLogger } from '@/core/patterns/singleton';
 
 import { AppConfig } from '@/config/app.config';
 import {
+  IAbortResumableUploadInput,
   IEnsureProjectFolderInput,
+  IInitiateResumableUploadInput,
+  IResumableUploadInitResult,
   IStorageCredentials,
   IStorageProvider,
   IUploadedFileResult,
   IUploadFileInput,
+  IVerifyResumableUploadInput,
 } from '@/infrastructure/storage';
 
 import { IResolvedStorageProvider, StorageService } from '@/modules/storage/storage.service';
@@ -32,9 +36,11 @@ const TASK_OTHER_PROJECT = '55555555-5555-4555-8555-555555555555';
 const INBOX_1 = '66666666-6666-4666-8666-666666666666';
 const INBOX_OTHER_PROJECT = '77777777-7777-4777-8777-777777777777';
 const USER_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const OTHER_USER_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
 const NOW = new Date('2026-12-15T18:00:00.000Z');
 const MAX_UPLOAD_BYTES = 1024;
+const MAX_RESUMABLE_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 function buildTestConfig(): AppConfig {
   return {
@@ -46,6 +52,7 @@ function buildTestConfig(): AppConfig {
     frontendOrigin: 'http://localhost:3000',
     publicApiUrl: 'http://localhost:4000/api',
     storageMaxUploadBytes: MAX_UPLOAD_BYTES,
+    storageMaxResumableUploadBytes: MAX_RESUMABLE_UPLOAD_BYTES,
     googleDrive: null,
     smtp: null,
     isProduction: false,
@@ -131,6 +138,8 @@ class FakeAttachmentsRepository {
       provider: data.provider,
       providerFileId: data.providerFileId,
       name: data.name,
+      relativePath: data.relativePath ?? null,
+      folderWebViewLink: data.folderWebViewLink ?? null,
       mimeType: data.mimeType,
       sizeBytes: data.sizeBytes,
       webViewLink: data.webViewLink,
@@ -146,6 +155,33 @@ class FakeAttachmentsRepository {
       throw new NotFoundException('Вложение не найдено', id, ErrorCodes.ATTACHMENT_NOT_FOUND);
     }
     this.store.delete(id);
+  }
+
+  public async deleteManyByIds(ids: readonly string[]): Promise<number> {
+    let deleted = 0;
+    for (const id of ids) {
+      if (this.store.delete(id)) deleted += 1;
+    }
+    return deleted;
+  }
+
+  public async countOtherAttachmentsWithFolderLink(
+    projectId: string,
+    folderWebViewLink: string,
+    excludeIds: readonly string[],
+  ): Promise<number> {
+    const excluded = new Set(excludeIds);
+    let count = 0;
+    for (const row of this.store.values()) {
+      if (
+        row.projectId === projectId &&
+        row.folderWebViewLink === folderWebViewLink &&
+        !excluded.has(row.id)
+      ) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   public async findProjectWithStudio(projectId: string): Promise<ProjectWithStudio | null> {
@@ -169,15 +205,26 @@ class FakeStorageProvider implements IStorageProvider {
   public readonly provider = StorageProvider.GOOGLE_DRIVE;
   public readonly ensureFolderCalls: IEnsureProjectFolderInput[] = [];
   public readonly uploadCalls: IUploadFileInput[] = [];
+  public readonly initResumableCalls: IInitiateResumableUploadInput[] = [];
+  public readonly verifyResumableCalls: IVerifyResumableUploadInput[] = [];
+  public readonly abortResumableCalls: IAbortResumableUploadInput[] = [];
   public readonly deletedCalls: Array<{ fileId: string; credentials: IStorageCredentials }> = [];
   public failDeleteWith: Error | null = null;
+  public failAbortWith: Error | null = null;
   private uploadCounter = 0;
+  private resumableCounter = 0;
 
   public async ensureProjectFolder(input: IEnsureProjectFolderInput) {
     this.ensureFolderCalls.push(input);
+    const segmentSuffix =
+      input.subfolderSegments && input.subfolderSegments.length > 0
+        ? `/${input.subfolderSegments.join('/')}`
+        : '';
+    const folderId = `folder-${input.subfolder ?? 'root'}${segmentSuffix}`;
     return {
-      folderId: `folder-${input.subfolder ?? 'root'}`,
-      name: `${input.studioName}/${input.projectTitle}/${input.subfolder ?? ''}`,
+      folderId,
+      name: `${input.studioName}/${input.projectTitle}/${input.subfolder ?? ''}${segmentSuffix}`,
+      webViewLink: `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`,
     };
   }
 
@@ -191,6 +238,41 @@ class FakeStorageProvider implements IStorageProvider {
       webViewLink: `https://drive.google.com/file/d/${fileId}/view`,
       sizeBytes: input.buffer.length,
     };
+  }
+
+  public async initiateResumableUpload(
+    input: IInitiateResumableUploadInput,
+  ): Promise<IResumableUploadInitResult> {
+    this.initResumableCalls.push(input);
+    this.resumableCounter += 1;
+    return {
+      provider: this.provider,
+      uploadUrl: `https://www.googleapis.com/upload/drive/v3/files?uploadId=session-${this.resumableCounter}`,
+      directToProvider: true,
+      chunkSizeBytes: 8 * 1024 * 1024,
+      providerSessionId: `provider-session-${this.resumableCounter}`,
+    };
+  }
+
+  public async verifyResumableUpload(
+    input: IVerifyResumableUploadInput,
+  ): Promise<IUploadedFileResult> {
+    this.verifyResumableCalls.push(input);
+    this.uploadCounter += 1;
+    const fileId = input.providerFileId ?? `drive-resumable-${this.uploadCounter}`;
+    return {
+      provider: this.provider,
+      providerFileId: fileId,
+      webViewLink: `https://drive.google.com/file/d/${fileId}/view`,
+      sizeBytes: input.expectedSizeBytes,
+    };
+  }
+
+  public async abortResumableUpload(input: IAbortResumableUploadInput): Promise<void> {
+    this.abortResumableCalls.push(input);
+    if (this.failAbortWith) {
+      throw this.failAbortWith;
+    }
   }
 
   public async deleteFile(providerFileId: string, credentials: IStorageCredentials): Promise<void> {
@@ -464,6 +546,436 @@ describe('AttachmentsService', () => {
       await expect(service.remove(PROJECT_2, created.id)).rejects.toMatchObject({
         code: ErrorCodes.ATTACHMENT_NOT_FOUND,
       });
+    });
+  });
+
+  describe('initResumableUpload', () => {
+    it('открывает resumable-сессию без relativePath и передаёт безопасный clientOrigin', async () => {
+      const session = await service.initResumableUpload(
+        PROJECT_1,
+        USER_ID,
+        {
+          fileName: 'Черновой_монтаж.mov',
+          mimeType: 'video/quicktime',
+          sizeBytes: 2 * 1024 * 1024,
+          inboxItemId: INBOX_1,
+        },
+        'https://studio.example.com',
+      );
+
+      expect(provider.ensureFolderCalls).toHaveLength(1);
+      expect(provider.ensureFolderCalls[0]).toMatchObject({
+        studioId: STUDIO_ID,
+        projectId: PROJECT_1,
+        subfolder: 'Материалы',
+      });
+      expect(provider.ensureFolderCalls[0]?.subfolderSegments).toBeUndefined();
+
+      expect(provider.initResumableCalls).toHaveLength(1);
+      expect(provider.initResumableCalls[0]).toMatchObject({
+        folderId: 'folder-Материалы',
+        fileName: 'Черновой_монтаж.mov',
+        mimeType: 'video/quicktime',
+        sizeBytes: 2 * 1024 * 1024,
+        clientOrigin: 'https://studio.example.com',
+        credentials,
+      });
+
+      expect(session).toMatchObject({
+        provider: StorageProvider.GOOGLE_DRIVE,
+        uploadUrl: 'https://www.googleapis.com/upload/drive/v3/files?uploadId=session-1',
+        directToProvider: true,
+        chunkSizeBytes: 8 * 1024 * 1024,
+        folderWebViewLink: null,
+      });
+      expect(session.sessionId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      expect(Date.parse(session.expiresAt)).toBeGreaterThan(Date.now());
+    });
+
+    it('подставляет frontendOrigin из конфига, если заголовок Origin отсутствует или не http(s)', async () => {
+      await service.initResumableUpload(
+        PROJECT_1,
+        USER_ID,
+        { fileName: 'clip.mp4', mimeType: 'video/mp4', sizeBytes: 1024 },
+        'javascript:alert(1)',
+      );
+
+      expect(provider.initResumableCalls[0]?.clientOrigin).toBe('http://localhost:3000');
+    });
+
+    it('создаёт вложенные папки по relativePath, сохраняет folderWebViewLink корневой папки и нормализует обратные слэши', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'A001.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 5 * 1024 * 1024,
+        taskId: TASK_1,
+        relativePath: 'День 1\\Камера A\\A001.mp4',
+      });
+
+      expect(provider.ensureFolderCalls).toHaveLength(2);
+      expect(provider.ensureFolderCalls[0]).toMatchObject({
+        subfolder: 'Задачи',
+        subfolderSegments: ['День 1'],
+      });
+      expect(provider.ensureFolderCalls[1]).toMatchObject({
+        subfolder: 'Задачи',
+        subfolderSegments: ['День 1', 'Камера A'],
+      });
+
+      expect(provider.initResumableCalls[0]?.folderId).toBe('folder-Задачи/День 1/Камера A');
+      expect(session.folderWebViewLink).toBe(
+        `https://drive.google.com/drive/folders/${encodeURIComponent('folder-Задачи/День 1')}`,
+      );
+    });
+
+    it('делает один вызов ensureProjectFolder для одноуровневой папки в relativePath', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'A001.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 4096,
+        relativePath: 'Исходники/A001.mp4',
+      });
+
+      expect(provider.ensureFolderCalls).toHaveLength(1);
+      expect(provider.ensureFolderCalls[0]).toMatchObject({
+        subfolder: 'Материалы',
+        subfolderSegments: ['Исходники'],
+      });
+      expect(session.folderWebViewLink).toBe(
+        `https://drive.google.com/drive/folders/${encodeURIComponent('folder-Материалы/Исходники')}`,
+      );
+    });
+
+    it('отклоняет файл больше storageMaxResumableUploadBytes с кодом FILE_TOO_LARGE', async () => {
+      await expect(
+        service.initResumableUpload(PROJECT_1, USER_ID, {
+          fileName: 'huge.mov',
+          mimeType: 'video/quicktime',
+          sizeBytes: MAX_RESUMABLE_UPLOAD_BYTES + 1,
+        }),
+      ).rejects.toMatchObject({
+        code: ErrorCodes.FILE_TOO_LARGE,
+      });
+      expect(provider.initResumableCalls).toHaveLength(0);
+    });
+
+    it('блокирует path traversal, управляющие символы и чрезмерную глубину в relativePath', async () => {
+      const invalidPaths = [
+        '../secret.mp4',
+        'День 1/../Камера/A001.mp4',
+        'День 1/./A001.mp4',
+        'День 1\0/A001.mp4',
+        'День 1\n/A001.mp4',
+        'a/b/c/d/e/f/g/h/i/j/file.mp4',
+        `${'a'.repeat(501)}/file.mp4`,
+      ];
+
+      for (const badPath of invalidPaths) {
+        await expect(
+          service.initResumableUpload(PROJECT_1, USER_ID, {
+            fileName: 'A001.mp4',
+            mimeType: 'video/mp4',
+            sizeBytes: 1000,
+            relativePath: badPath,
+          }),
+        ).rejects.toMatchObject({ code: ErrorCodes.VALIDATION });
+      }
+      expect(provider.ensureFolderCalls).toHaveLength(0);
+      expect(provider.initResumableCalls).toHaveLength(0);
+    });
+
+    it('проверяет принадлежность taskId и inboxItemId проекту', async () => {
+      await expect(
+        service.initResumableUpload(PROJECT_1, USER_ID, {
+          fileName: 'a.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 100,
+          taskId: TASK_OTHER_PROJECT,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCodes.TASK_NOT_FOUND });
+
+      await expect(
+        service.initResumableUpload(PROJECT_1, USER_ID, {
+          fileName: 'a.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 100,
+          inboxItemId: INBOX_OTHER_PROJECT,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCodes.INBOX_ITEM_NOT_FOUND });
+    });
+  });
+
+  describe('completeResumableUpload', () => {
+    it('верифицирует файл, сохраняет вложение с relativePath и folderWebViewLink и делает сессию одноразовой', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'A001.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 4096,
+        inboxItemId: INBOX_1,
+        relativePath: 'День 1/Камера A/A001.mp4',
+      });
+
+      const attachment = await service.completeResumableUpload(
+        PROJECT_1,
+        USER_ID,
+        session.sessionId,
+        { providerFileId: 'drive-uploaded-42' },
+      );
+
+      expect(provider.verifyResumableCalls).toHaveLength(1);
+      expect(provider.verifyResumableCalls[0]).toMatchObject({
+        expectedFolderId: 'folder-Материалы/День 1/Камера A',
+        expectedSizeBytes: 4096,
+        fileName: 'A001.mp4',
+        mimeType: 'video/mp4',
+        providerFileId: 'drive-uploaded-42',
+        providerSessionId: 'provider-session-1',
+        credentials,
+      });
+
+      expect(attachment).toMatchObject({
+        projectId: PROJECT_1,
+        taskId: null,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'drive-uploaded-42',
+        name: 'A001.mp4',
+        relativePath: 'День 1/Камера A/A001.mp4',
+        folderWebViewLink: session.folderWebViewLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 4096,
+        webViewLink: 'https://drive.google.com/file/d/drive-uploaded-42/view',
+        uploadedBy: { id: USER_ID, name: 'Аня' },
+      });
+
+      // Повторное завершение той же сессии невозможно (single-use)
+      await expect(
+        service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {
+          providerFileId: 'drive-uploaded-42',
+        }),
+      ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+    });
+
+    it('отклоняет попытку завершить чужую сессию (IDOR по userId или projectId) без её удаления', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'secret.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 2048,
+      });
+
+      await expect(
+        service.completeResumableUpload(PROJECT_1, OTHER_USER_ID, session.sessionId, {}),
+      ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+
+      await expect(
+        service.completeResumableUpload(PROJECT_2, USER_ID, session.sessionId, {}),
+      ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+
+      // Оригинальный владелец всё ещё может завершить свою сессию
+      const attachment = await service.completeResumableUpload(
+        PROJECT_1,
+        USER_ID,
+        session.sessionId,
+        { providerFileId: 'owner-file-1' },
+      );
+      expect(attachment.providerFileId).toBe('owner-file-1');
+    });
+
+    it('отклоняет истёкшую сессию с кодом UPLOAD_SESSION_EXPIRED', async () => {
+      const baseNow = NOW.getTime();
+      const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(baseNow);
+      try {
+        const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+          fileName: 'old.mp4',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+        });
+
+        dateSpy.mockReturnValue(baseNow + 2 * 60 * 60 * 1000 + 1000);
+
+        await expect(
+          service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {}),
+        ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_EXPIRED });
+      } finally {
+        dateSpy.mockRestore();
+      }
+    });
+
+    it('откатывает загруженный файл у провайдера при ошибке сохранения записи в БД', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'rollback.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 2048,
+      });
+      repo.failNextCreateWith = new Error('DB write failed');
+
+      await expect(
+        service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {
+          providerFileId: 'drive-rollback-1',
+        }),
+      ).rejects.toThrow('DB write failed');
+
+      expect(provider.deletedCalls).toEqual([{ fileId: 'drive-rollback-1', credentials }]);
+      expect(repo.store.size).toBe(0);
+    });
+  });
+
+  describe('abortResumableUpload и onModuleDestroy', () => {
+    it('вызывает abortResumableUpload у провайдера и удаляет сессию', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'cancel.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+      });
+
+      await service.abortResumableUpload(PROJECT_1, USER_ID, session.sessionId);
+
+      expect(provider.abortResumableCalls).toHaveLength(1);
+      expect(provider.abortResumableCalls[0]).toMatchObject({
+        uploadUrl: session.uploadUrl,
+        providerSessionId: 'provider-session-1',
+        credentials,
+      });
+
+      await expect(
+        service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {}),
+      ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+    });
+
+    it('идемпотентна для неизвестной или чужой сессии', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'keep.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+      });
+
+      await expect(
+        service.abortResumableUpload(PROJECT_1, USER_ID, '00000000-0000-4000-8000-000000000000'),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.abortResumableUpload(PROJECT_1, OTHER_USER_ID, session.sessionId),
+      ).resolves.toBeUndefined();
+
+      expect(provider.abortResumableCalls).toHaveLength(0);
+    });
+
+    it('очищает все активные сессии при onModuleDestroy', async () => {
+      const session = await service.initResumableUpload(PROJECT_1, USER_ID, {
+        fileName: 'cleanup.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: 1024,
+      });
+
+      service.onModuleDestroy();
+
+      await expect(
+        service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {}),
+      ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+    });
+  });
+
+  describe('removeFolder()', () => {
+    it('удаляет всю папку на Google Диске одним вызовом deleteFile(folderId) и очищает кэш студии', async () => {
+      const folderLink = 'https://drive.google.com/drive/folders/drive-folder-abc';
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-1',
+        name: 'clip01.mp4',
+        relativePath: 'День 1/Камера A/clip01.mp4',
+        folderWebViewLink: folderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 100n,
+        webViewLink: 'https://drive.google.com/file/d/file-1/view',
+        uploadedById: USER_ID,
+      });
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-2',
+        name: 'sound.wav',
+        relativePath: 'День 1/Звук/sound.wav',
+        folderWebViewLink: folderLink,
+        mimeType: 'audio/wav',
+        sizeBytes: 50n,
+        webViewLink: 'https://drive.google.com/file/d/file-2/view',
+        uploadedById: USER_ID,
+      });
+      const keepStandalone = await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-keep',
+        name: 'standalone.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 20n,
+        webViewLink: 'https://drive.google.com/file/d/file-keep/view',
+        uploadedById: USER_ID,
+      });
+
+      const invalidateSpy = jest.spyOn(provider, 'invalidateStudioCache');
+
+      await service.removeFolder(PROJECT_1, {
+        folderName: 'День 1',
+        inboxItemId: INBOX_1,
+      });
+
+      expect(repo.store.size).toBe(1);
+      expect(repo.store.has(keepStandalone.id)).toBe(true);
+      expect(provider.deletedCalls).toEqual([{ fileId: 'drive-folder-abc', credentials }]);
+      expect(invalidateSpy).toHaveBeenCalledWith(STUDIO_ID);
+    });
+
+    it('удаляет файлы поштучно, если на ту же папку Google Диска ссылается другой материал проекта', async () => {
+      const sharedFolderLink = 'https://drive.google.com/drive/folders/shared-folder-1';
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-in-inbox',
+        name: 'clip01.mp4',
+        relativePath: 'День 1/clip01.mp4',
+        folderWebViewLink: sharedFolderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 100n,
+        webViewLink: 'https://drive.google.com/file/d/file-in-inbox/view',
+        uploadedById: USER_ID,
+      });
+      await repo.create({
+        projectId: PROJECT_1,
+        taskId: TASK_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-in-task',
+        name: 'clip02.mp4',
+        relativePath: 'День 1/clip02.mp4',
+        folderWebViewLink: sharedFolderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 120n,
+        webViewLink: 'https://drive.google.com/file/d/file-in-task/view',
+        uploadedById: USER_ID,
+      });
+
+      await service.removeFolder(PROJECT_1, {
+        folderName: 'День 1',
+        inboxItemId: INBOX_1,
+      });
+
+      expect(provider.deletedCalls).toEqual([{ fileId: 'file-in-inbox', credentials }]);
+      expect(repo.store.size).toBe(1);
+    });
+
+    it('отклоняет некорректное имя папки и бросает 404, если папка не найдена', async () => {
+      await expect(
+        service.removeFolder(PROJECT_1, { folderName: '../secret' }),
+      ).rejects.toMatchObject({ code: ErrorCodes.VALIDATION });
+
+      await expect(
+        service.removeFolder(PROJECT_1, { folderName: 'Несуществующая папка' }),
+      ).rejects.toMatchObject({ code: ErrorCodes.ATTACHMENT_NOT_FOUND });
     });
   });
 });

@@ -1,3 +1,5 @@
+import type { Readable } from 'node:stream';
+
 import { Inject, Injectable } from '@nestjs/common';
 
 import {
@@ -18,6 +20,7 @@ import { APP_CONFIG, AppConfig } from '@/config/app.config';
 import {
   GoogleDriveStorageProvider,
   IDevStoredFile,
+  ILocalDevChunkResult,
   IStorageCredentials,
   IStorageProvider,
   LocalDevStorageProvider,
@@ -215,5 +218,14 @@ export class StorageService {
       throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
     }
     return file;
+  }
+
+  /** Записывает очередной чанк локальной resumable-загрузки в `LocalDevStorageProvider`. */
+  public async writeDevUploadChunk(
+    providerSessionId: string,
+    source: Readable | Buffer,
+    contentRange?: string,
+  ): Promise<ILocalDevChunkResult> {
+    return this.localDev.writeResumableChunk(providerSessionId, source, contentRange);
   }
 }

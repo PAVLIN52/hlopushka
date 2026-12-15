@@ -29,6 +29,8 @@ export interface InboxAttachmentRecord {
   readonly provider: StorageProvider;
   readonly providerFileId: string;
   readonly name: string;
+  readonly relativePath: string | null;
+  readonly folderWebViewLink: string | null;
   readonly mimeType: string;
   readonly sizeBytes: bigint;
   readonly webViewLink: string;
@@ -107,6 +109,8 @@ export class InboxItemRecord {
         provider: attachment.provider,
         providerFileId: attachment.providerFileId,
         name: attachment.name,
+        relativePath: attachment.relativePath,
+        folderWebViewLink: attachment.folderWebViewLink,
         mimeType: attachment.mimeType,
         sizeBytes: Number(attachment.sizeBytes),
         webViewLink: attachment.webViewLink,
@@ -316,6 +320,8 @@ export class InboxRepository
         provider: attachment.provider as StorageProvider,
         providerFileId: attachment.providerFileId,
         name: attachment.name,
+        relativePath: attachment.relativePath,
+        folderWebViewLink: attachment.folderWebViewLink,
         mimeType: attachment.mimeType,
         sizeBytes: attachment.sizeBytes,
         webViewLink: attachment.webViewLink,

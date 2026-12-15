@@ -23,6 +23,8 @@ export interface AttachmentRecord {
   readonly provider: StorageProvider;
   readonly providerFileId: string;
   readonly name: string;
+  readonly relativePath: string | null;
+  readonly folderWebViewLink: string | null;
   readonly mimeType: string;
   readonly sizeBytes: bigint;
   readonly webViewLink: string;
@@ -38,6 +40,8 @@ export interface CreateAttachmentData {
   provider: StorageProvider;
   providerFileId: string;
   name: string;
+  relativePath?: string | null;
+  folderWebViewLink?: string | null;
   mimeType: string;
   sizeBytes: bigint;
   webViewLink: string;
@@ -68,6 +72,8 @@ export function toAttachmentDto(row: AttachmentRecord): AttachmentDto {
     provider: row.provider,
     providerFileId: row.providerFileId,
     name: row.name,
+    relativePath: row.relativePath,
+    folderWebViewLink: row.folderWebViewLink,
     mimeType: row.mimeType,
     sizeBytes: Number(row.sizeBytes),
     webViewLink: row.webViewLink,
@@ -132,6 +138,8 @@ export class AttachmentsRepository
         provider: data.provider,
         providerFileId: data.providerFileId,
         name: data.name,
+        relativePath: data.relativePath ?? null,
+        folderWebViewLink: data.folderWebViewLink ?? null,
         mimeType: data.mimeType,
         sizeBytes: data.sizeBytes,
         webViewLink: data.webViewLink,
@@ -160,6 +168,10 @@ export class AttachmentsRepository
         ...(data.provider !== undefined ? { provider: data.provider } : {}),
         ...(data.providerFileId !== undefined ? { providerFileId: data.providerFileId } : {}),
         ...(data.name !== undefined ? { name: data.name } : {}),
+        ...(data.relativePath !== undefined ? { relativePath: data.relativePath } : {}),
+        ...(data.folderWebViewLink !== undefined
+          ? { folderWebViewLink: data.folderWebViewLink }
+          : {}),
         ...(data.mimeType !== undefined ? { mimeType: data.mimeType } : {}),
         ...(data.sizeBytes !== undefined ? { sizeBytes: data.sizeBytes } : {}),
         ...(data.webViewLink !== undefined ? { webViewLink: data.webViewLink } : {}),
@@ -179,6 +191,30 @@ export class AttachmentsRepository
       throw new NotFoundException('Вложение не найдено', id, ErrorCodes.ATTACHMENT_NOT_FOUND);
     }
     await this.prisma.attachment.delete({ where: { id } });
+  }
+
+  /** Пакетно удаляет вложения по списку идентификаторов. */
+  public async deleteManyByIds(ids: readonly string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    const result = await this.prisma.attachment.deleteMany({
+      where: { id: { in: [...ids] } },
+    });
+    return result.count;
+  }
+
+  /** Проверяет, есть ли в проекте другие вложения, ссылающиеся на ту же папку Google Диска. */
+  public async countOtherAttachmentsWithFolderLink(
+    projectId: string,
+    folderWebViewLink: string,
+    excludeIds: readonly string[],
+  ): Promise<number> {
+    return this.prisma.attachment.count({
+      where: {
+        projectId,
+        folderWebViewLink,
+        id: { notIn: [...excludeIds] },
+      },
+    });
   }
 
   /** Возвращает проект и данные его студии (для определения облачного хранилища и папок). */
@@ -233,6 +269,8 @@ export class AttachmentsRepository
       provider: row.provider as StorageProvider,
       providerFileId: row.providerFileId,
       name: row.name,
+      relativePath: row.relativePath,
+      folderWebViewLink: row.folderWebViewLink,
       mimeType: row.mimeType,
       sizeBytes: row.sizeBytes,
       webViewLink: row.webViewLink,

@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -14,7 +15,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type {} from 'multer';
 
-import { AttachmentDto, ProjectAction } from '@hlopushka/shared';
+import { AttachmentDto, ProjectAction, ResumableUploadSessionDto } from '@hlopushka/shared';
 
 import { ErrorCodes } from '@/core/exceptions';
 
@@ -24,11 +25,18 @@ import { UuidPipe } from '@/common/pipes/uuid.pipe';
 
 import { AttachmentsService } from './attachments.service';
 import { AttachmentsQueryDto } from './dto/attachments-query.dto';
+import { CompleteResumableUploadRequestDto } from './dto/complete-resumable-upload.dto';
 import { CreateLinkAttachmentDto } from './dto/create-link-attachment.dto';
+import { DeleteFolderAttachmentsQueryDto } from './dto/delete-folder-attachments.dto';
+import { InitResumableUploadRequestDto } from './dto/init-resumable-upload.dto';
 import { UploadAttachmentDto } from './dto/upload-attachment.dto';
 
 const PROJECT_ID = new UuidPipe('Проект не найден', ErrorCodes.PROJECT_NOT_FOUND);
 const ATTACHMENT_ID = new UuidPipe('Вложение не найдено', ErrorCodes.ATTACHMENT_NOT_FOUND);
+const UPLOAD_SESSION_ID = new UuidPipe(
+  'Сессия загрузки не найдена',
+  ErrorCodes.UPLOAD_SESSION_NOT_FOUND,
+);
 
 /** HTTP-эндпоинты вложений проекта: просмотр, загрузка файлов, внешние ссылки и удаление. */
 @Controller('projects/:id/attachments')
@@ -57,6 +65,41 @@ export class AttachmentsController {
     return this.attachments.uploadFile(projectId, user.id, file, dto);
   }
 
+  @Post('upload-sessions')
+  @ProjectAccess(ProjectAction.VIEW)
+  @HttpCode(HttpStatus.CREATED)
+  public async initResumableUpload(
+    @Param('id', PROJECT_ID) projectId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: InitResumableUploadRequestDto,
+    @Headers('origin') origin: string | undefined,
+  ): Promise<ResumableUploadSessionDto> {
+    return this.attachments.initResumableUpload(projectId, user.id, dto, origin);
+  }
+
+  @Post('upload-sessions/:sessionId/complete')
+  @ProjectAccess(ProjectAction.VIEW)
+  @HttpCode(HttpStatus.CREATED)
+  public async completeResumableUpload(
+    @Param('id', PROJECT_ID) projectId: string,
+    @Param('sessionId', UPLOAD_SESSION_ID) sessionId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: CompleteResumableUploadRequestDto,
+  ): Promise<AttachmentDto> {
+    return this.attachments.completeResumableUpload(projectId, user.id, sessionId, dto);
+  }
+
+  @Delete('upload-sessions/:sessionId')
+  @ProjectAccess(ProjectAction.VIEW)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  public async abortResumableUpload(
+    @Param('id', PROJECT_ID) projectId: string,
+    @Param('sessionId') sessionId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ): Promise<void> {
+    await this.attachments.abortResumableUpload(projectId, user.id, sessionId);
+  }
+
   @Post('link')
   @ProjectAccess(ProjectAction.VIEW)
   @HttpCode(HttpStatus.CREATED)
@@ -66,6 +109,16 @@ export class AttachmentsController {
     @Body() dto: CreateLinkAttachmentDto,
   ): Promise<AttachmentDto> {
     return this.attachments.createExternalLink(projectId, user.id, dto);
+  }
+
+  @Delete('folder')
+  @ProjectAccess(ProjectAction.MANAGE)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  public async removeFolder(
+    @Param('id', PROJECT_ID) projectId: string,
+    @Query() query: DeleteFolderAttachmentsQueryDto,
+  ): Promise<void> {
+    await this.attachments.removeFolder(projectId, query);
   }
 
   @Delete(':attachmentId')

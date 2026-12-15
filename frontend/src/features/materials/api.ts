@@ -1,6 +1,7 @@
 import type {
   ApiError,
   AttachmentDto,
+  CompleteResumableUploadDto,
   ConvertInboxItemResultDto,
   ConvertInboxItemToTaskDto,
   CreateExternalLinkAttachmentDto,
@@ -8,6 +9,8 @@ import type {
   GoogleAuthUrlDto,
   InboxItemDto,
   InboxStatus,
+  InitResumableUploadDto,
+  ResumableUploadSessionDto,
   StudioStorageStatusDto,
   UpdateInboxItemDto,
 } from '@hlopushka/shared';
@@ -141,4 +144,40 @@ export function createExternalLinkAttachment(
 /** Удаление вложения проекта (только руководитель). */
 export function deleteProjectAttachment(projectId: string, attachmentId: string): Promise<void> {
   return api.delete<void>(`/projects/${projectId}/attachments/${attachmentId}`);
+}
+
+/** Удаление загруженной папки целиком вместе с её файлами в облаке (только руководитель). */
+export function deleteProjectFolderAttachments(
+  projectId: string,
+  params: { folderName: string; taskId?: string; inboxItemId?: string },
+): Promise<void> {
+  return api.delete<void>(`/projects/${projectId}/attachments/folder${buildQuery(params)}`);
+}
+
+/** Открытие resumable-сессии для прямой чанковой загрузки файла в облако проекта. */
+export function initResumableUpload(
+  projectId: string,
+  dto: InitResumableUploadDto,
+): Promise<ResumableUploadSessionDto> {
+  return api.post<ResumableUploadSessionDto>(
+    `/projects/${projectId}/attachments/upload-sessions`,
+    dto,
+  );
+}
+
+/** Подтверждение завершения resumable-загрузки и создание записи вложения в БД. */
+export function completeResumableUpload(
+  projectId: string,
+  sessionId: string,
+  dto?: CompleteResumableUploadDto,
+): Promise<AttachmentDto> {
+  return api.post<AttachmentDto>(
+    `/projects/${projectId}/attachments/upload-sessions/${sessionId}/complete`,
+    dto ?? {},
+  );
+}
+
+/** Отмена активной resumable-сессии загрузки и очистка временных данных на сервере/в облаке. */
+export function abortResumableUpload(projectId: string, sessionId: string): Promise<void> {
+  return api.delete<void>(`/projects/${projectId}/attachments/upload-sessions/${sessionId}`);
 }
