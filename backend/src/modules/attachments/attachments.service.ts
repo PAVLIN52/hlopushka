@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy } from '@nestjs/common';
 import type {} from 'multer';
 
-import { AttachmentDto, StorageProvider } from '@hlopushka/shared';
+import { AttachmentDto, ResumableUploadSessionDto, StorageProvider } from '@hlopushka/shared';
 
 import { ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import type { IStorageFolderMeta } from '@/core/patterns/proxy';
 import { AppLogger } from '@/core/patterns/singleton';
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
@@ -14,7 +15,9 @@ import { StorageService } from '@/modules/storage/storage.service';
 
 import { AttachmentsRepository } from './attachments.repository';
 import { AttachmentsQueryDto } from './dto/attachments-query.dto';
+import { CompleteResumableUploadRequestDto } from './dto/complete-resumable-upload.dto';
 import { CreateLinkAttachmentDto } from './dto/create-link-attachment.dto';
+import { InitResumableUploadRequestDto } from './dto/init-resumable-upload.dto';
 import { UploadAttachmentDto } from './dto/upload-attachment.dto';
 
 const DEFAULT_MIME_TYPE = 'application/octet-stream';
@@ -23,8 +26,115 @@ const DEFAULT_FILE_NAME = 'file';
 const MAX_FILE_NAME_LENGTH = 255;
 const MAX_MIME_TYPE_LENGTH = 150;
 const MAX_EXTERNAL_URL_LENGTH = 1000;
+const MAX_RELATIVE_PATH_LENGTH = 500;
+const MAX_RELATIVE_PATH_DEPTH = 10;
+const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const FOLDER_TASKS = 'Задачи';
 const FOLDER_MATERIALS = 'Материалы';
+
+/** Активная серверная сессия прямой чанковой загрузки файла. */
+interface IActiveUploadSession {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly studioId: string;
+  readonly userId: string;
+  readonly taskId: string | null;
+  readonly inboxItemId: string | null;
+  readonly targetFolderId: string;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly relativePath: string | null;
+  readonly folderWebViewLink: string | null;
+  readonly provider: StorageProvider;
+  readonly uploadUrl: string;
+  readonly providerSessionId?: string;
+  readonly expiresAt: Date;
+}
+
+/** Результат нормализации относительного пути файла внутри загружаемой папки. */
+interface INormalizedRelativePath {
+  readonly relativePath: string | null;
+  readonly folderSegments: string[];
+  readonly topFolderName: string | null;
+}
+
+/** Проверяет наличие нулевого байта или управляющих ASCII-символов в строке. */
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Нормализует и валидирует относительный путь файла при загрузке целой папки
+ * (например `День 1/Камера A/A001.mp4`), блокируя path traversal и управляющие символы.
+ */
+function normalizeRelativePath(raw?: string): INormalizedRelativePath {
+  if (raw === undefined || raw.length === 0) {
+    return { relativePath: null, folderSegments: [], topFolderName: null };
+  }
+
+  if (hasControlChars(raw) || raw.length > MAX_RELATIVE_PATH_LENGTH) {
+    throw new ValidationException(
+      'Недопустимый относительный путь файла',
+      null,
+      ErrorCodes.VALIDATION,
+    );
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { relativePath: null, folderSegments: [], topFolderName: null };
+  }
+
+  const normalizedSlashes = trimmed.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const segments = normalizedSlashes
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+
+  if (segments.length > MAX_RELATIVE_PATH_DEPTH) {
+    throw new ValidationException(
+      'Недопустимый относительный путь файла',
+      null,
+      ErrorCodes.VALIDATION,
+    );
+  }
+
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..' || hasControlChars(segment)) {
+      throw new ValidationException(
+        'Недопустимый относительный путь файла',
+        null,
+        ErrorCodes.VALIDATION,
+      );
+    }
+  }
+
+  if (segments.length <= 1) {
+    return { relativePath: null, folderSegments: [], topFolderName: null };
+  }
+
+  const relativePath = segments.join('/');
+  if (relativePath.length > MAX_RELATIVE_PATH_LENGTH) {
+    throw new ValidationException(
+      'Недопустимый относительный путь файла',
+      null,
+      ErrorCodes.VALIDATION,
+    );
+  }
+
+  return {
+    relativePath,
+    folderSegments: segments.slice(0, -1),
+    topFolderName: segments[0] ?? null,
+  };
+}
 
 /**
  * Аккуратно нормализует имя загруженного файла:
@@ -70,12 +180,19 @@ function normalizeUploadedFileName(rawName: string | undefined): string {
  * с откатом при сбое БД, прикрепление внешних ссылок и безопасное удаление.
  */
 @Injectable()
-export class AttachmentsService {
+export class AttachmentsService implements OnModuleDestroy {
+  private readonly uploadSessions = new Map<string, IActiveUploadSession>();
+
   constructor(
     private readonly repo: AttachmentsRepository,
     private readonly storage: StorageService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
+
+  /** Детерминированно очищает активные resumable-сессии при остановке модуля (принцип IV). */
+  public onModuleDestroy(): void {
+    this.uploadSessions.clear();
+  }
 
   /** Возвращает вложения проекта с опциональной фильтрацией по задаче или материалу. */
   public async list(
@@ -176,6 +293,242 @@ export class AttachmentsService {
   }
 
   /**
+   * Открывает resumable-сессию прямой чанковой загрузки файла (включая сохранение
+   * вложенной иерархии папок через `relativePath`).
+   */
+  public async initResumableUpload(
+    projectId: string,
+    userId: string,
+    dto: InitResumableUploadRequestDto,
+    clientOrigin?: string,
+  ): Promise<ResumableUploadSessionDto> {
+    this.sweepExpiredSessions();
+
+    if (!Number.isFinite(dto.sizeBytes) || dto.sizeBytes <= 0) {
+      throw new ValidationException(
+        'Размер файла должен быть больше 0 байт',
+        dto.sizeBytes,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    if (dto.sizeBytes > this.config.storageMaxResumableUploadBytes) {
+      throw new ValidationException(
+        'Файл превышает допустимый размер',
+        dto.sizeBytes,
+        ErrorCodes.FILE_TOO_LARGE,
+      );
+    }
+
+    const { relativePath, folderSegments, topFolderName } = normalizeRelativePath(dto.relativePath);
+    await this.assertTargetsBelongToProject(projectId, dto.taskId, dto.inboxItemId);
+
+    const project = await this.repo.findProjectWithStudio(projectId);
+    if (!project) {
+      throw new NotFoundException('Проект не найден', projectId, ErrorCodes.PROJECT_NOT_FOUND);
+    }
+
+    const { provider, credentials } = await this.storage.resolveProviderForStudio(project.studioId);
+    const fileName = normalizeUploadedFileName(dto.fileName);
+    const mimeType = (
+      dto.mimeType?.replace(/[\r\n\0]+/g, '').trim() || DEFAULT_MIME_TYPE
+    ).slice(0, MAX_MIME_TYPE_LENGTH);
+    const baseFolder = dto.taskId ? FOLDER_TASKS : FOLDER_MATERIALS;
+
+    let targetFolder: IStorageFolderMeta;
+    let folderWebViewLink: string | null = null;
+
+    if (folderSegments.length > 0 && topFolderName) {
+      const topFolder = await provider.ensureProjectFolder({
+        studioId: project.studioId,
+        studioName: project.studioName,
+        projectId: project.id,
+        projectTitle: project.title,
+        subfolder: baseFolder,
+        subfolderSegments: [topFolderName],
+        credentials,
+      });
+      folderWebViewLink = topFolder.webViewLink ?? null;
+
+      if (folderSegments.length > 1) {
+        targetFolder = await provider.ensureProjectFolder({
+          studioId: project.studioId,
+          studioName: project.studioName,
+          projectId: project.id,
+          projectTitle: project.title,
+          subfolder: baseFolder,
+          subfolderSegments: folderSegments,
+          credentials,
+        });
+      } else {
+        targetFolder = topFolder;
+      }
+    } else {
+      targetFolder = await provider.ensureProjectFolder({
+        studioId: project.studioId,
+        studioName: project.studioName,
+        projectId: project.id,
+        projectTitle: project.title,
+        subfolder: baseFolder,
+        credentials,
+      });
+    }
+
+    const origin = this.resolveClientOrigin(clientOrigin);
+    const init = await provider.initiateResumableUpload({
+      folderId: targetFolder.folderId,
+      fileName,
+      mimeType,
+      sizeBytes: dto.sizeBytes,
+      clientOrigin: origin,
+      credentials,
+    });
+
+    const sessionId = randomUUID();
+    const expiresAt = new Date(Date.now() + UPLOAD_SESSION_TTL_MS);
+
+    this.uploadSessions.set(sessionId, {
+      sessionId,
+      projectId,
+      studioId: project.studioId,
+      userId,
+      taskId: dto.taskId ?? null,
+      inboxItemId: dto.inboxItemId ?? null,
+      targetFolderId: targetFolder.folderId,
+      fileName,
+      mimeType,
+      sizeBytes: dto.sizeBytes,
+      relativePath,
+      folderWebViewLink,
+      provider: init.provider,
+      uploadUrl: init.uploadUrl,
+      providerSessionId: init.providerSessionId,
+      expiresAt,
+    });
+
+    return {
+      sessionId,
+      provider: init.provider,
+      uploadUrl: init.uploadUrl,
+      directToProvider: init.directToProvider,
+      chunkSizeBytes: init.chunkSizeBytes,
+      folderWebViewLink,
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
+  /**
+   * Верифицирует загруженный через resumable-сессию файл у провайдера и создаёт запись вложения.
+   * Сессия одноразовая; при ошибке записи в БД загруженный файл удаляется у провайдера.
+   */
+  public async completeResumableUpload(
+    projectId: string,
+    userId: string,
+    sessionId: string,
+    dto: CompleteResumableUploadRequestDto = {},
+  ): Promise<AttachmentDto> {
+    const session = this.uploadSessions.get(sessionId);
+    if (!session || session.projectId !== projectId || session.userId !== userId) {
+      throw new NotFoundException(
+        'Сессия загрузки не найдена',
+        sessionId,
+        ErrorCodes.UPLOAD_SESSION_NOT_FOUND,
+      );
+    }
+
+    const nowMs = Date.now();
+    if (session.expiresAt.getTime() < nowMs) {
+      this.uploadSessions.delete(sessionId);
+      this.sweepExpiredSessions(nowMs);
+      throw new ValidationException(
+        'Сессия загрузки истекла',
+        sessionId,
+        ErrorCodes.UPLOAD_SESSION_EXPIRED,
+      );
+    }
+
+    this.uploadSessions.delete(sessionId);
+    this.sweepExpiredSessions(nowMs);
+
+    const { provider, credentials } = await this.storage.resolveProviderForStudio(session.studioId);
+    const uploaded = await provider.verifyResumableUpload({
+      expectedFolderId: session.targetFolderId,
+      expectedSizeBytes: session.sizeBytes,
+      fileName: session.fileName,
+      mimeType: session.mimeType,
+      providerFileId: dto.providerFileId,
+      providerSessionId: session.providerSessionId,
+      credentials,
+    });
+
+    try {
+      const record = await this.repo.create({
+        projectId,
+        taskId: session.taskId,
+        inboxItemId: session.inboxItemId,
+        provider: uploaded.provider,
+        providerFileId: uploaded.providerFileId,
+        name: session.fileName,
+        relativePath: session.relativePath,
+        folderWebViewLink: session.folderWebViewLink,
+        mimeType: session.mimeType,
+        sizeBytes: BigInt(uploaded.sizeBytes),
+        webViewLink: uploaded.webViewLink,
+        uploadedById: userId,
+      });
+      return this.repo.toDto(record);
+    } catch (dbError: unknown) {
+      try {
+        await provider.deleteFile(uploaded.providerFileId, credentials);
+      } catch (cleanupError: unknown) {
+        AppLogger.getInstance().error(
+          `Не удалось откатить загруженный файл ${uploaded.providerFileId} после ошибки БД: ${
+            cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+          }`,
+          AttachmentsService.name,
+          cleanupError instanceof Error ? cleanupError.stack : undefined,
+        );
+      }
+      throw dbError;
+    }
+  }
+
+  /**
+   * Отменяет активную resumable-сессию и очищает незавершённый файл у провайдера.
+   * Идемпотентна: неизвестная или чужая сессия тихо игнорируется.
+   */
+  public async abortResumableUpload(
+    projectId: string,
+    userId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const session = this.uploadSessions.get(sessionId);
+    if (!session || session.projectId !== projectId || session.userId !== userId) {
+      return;
+    }
+
+    this.uploadSessions.delete(sessionId);
+
+    try {
+      const { provider, credentials } = await this.storage.resolveProviderForStudio(
+        session.studioId,
+      );
+      await provider.abortResumableUpload({
+        uploadUrl: session.uploadUrl,
+        providerSessionId: session.providerSessionId,
+        credentials,
+      });
+    } catch (error: unknown) {
+      AppLogger.getInstance().warn(
+        `Не удалось отменить resumable-сессию ${sessionId} у провайдера: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        AttachmentsService.name,
+      );
+    }
+  }
+
+  /**
    * Прикрепляет внешнюю ссылку (`http://` или `https://`) к проекту, задаче или материалу.
    */
   public async createExternalLink(
@@ -234,6 +587,22 @@ export class AttachmentsService {
         );
       }
     }
+  }
+
+  private sweepExpiredSessions(nowMs = Date.now()): void {
+    for (const [id, session] of this.uploadSessions.entries()) {
+      if (session.expiresAt.getTime() < nowMs) {
+        this.uploadSessions.delete(id);
+      }
+    }
+  }
+
+  private resolveClientOrigin(clientOrigin?: string): string {
+    const trimmed = clientOrigin?.trim();
+    if (trimmed && (trimmed.startsWith('http://') || trimmed.startsWith('https://'))) {
+      return trimmed;
+    }
+    return this.config.frontendOrigin;
   }
 
   private parseAllowedExternalUrl(rawUrl: string): string {

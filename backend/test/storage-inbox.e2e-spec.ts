@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import type { Response as SupertestResponse } from 'supertest';
 
 import {
   AttachmentDto,
@@ -7,6 +8,7 @@ import {
   InboxItemDto,
   InboxStatus,
   Priority,
+  ResumableUploadSessionDto,
   Stage,
   StorageProvider,
   StudioRole,
@@ -186,6 +188,191 @@ describe('Хранилище студии, «Пачка» материалов �
 
       await head.agent.delete(`/api/projects/${projectId}/attachments/${uploaded.id}`).expect(204);
       await head.agent.delete(`/api/projects/${projectId}/attachments/${linkAttachment.id}`).expect(204);
+    });
+  });
+
+  describe('Resumable Upload и папки', () => {
+    const parseBinaryResponse = (
+      res: SupertestResponse,
+      callback: (err: Error | null, body: Buffer) => void,
+    ): void => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer | string) => {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      res.on('end', () => callback(null, Buffer.concat(chunks)));
+      res.on('error', (err: Error) => callback(err, Buffer.alloc(0)));
+    };
+
+    it('выполняет одноразовый PUT resumable upload с вложенным relativePath и одноразовым complete', async () => {
+      const inboxItem = (
+        await head.agent
+          .post(`/api/projects/${projectId}/inbox`)
+          .send({ title: 'Исходники со съёмки День 1' })
+          .expect(201)
+      ).body as InboxItemDto;
+
+      const payload = Buffer.from('video-bytes!');
+      expect(payload.length).toBe(12);
+
+      const session = (
+        await head.agent
+          .post(`/api/projects/${projectId}/attachments/upload-sessions`)
+          .send({
+            fileName: 'A001.mp4',
+            mimeType: 'video/mp4',
+            sizeBytes: payload.length,
+            relativePath: 'День 1/Камера A/A001.mp4',
+            inboxItemId: inboxItem.id,
+          })
+          .expect(201)
+      ).body as ResumableUploadSessionDto;
+
+      expect(typeof session.sessionId).toBe('string');
+      expect(session.sessionId.length).toBeGreaterThan(0);
+      expect(session.directToProvider).toBe(false);
+      expect(session.chunkSizeBytes).toBeGreaterThan(0);
+
+      const uploadPath = new URL(session.uploadUrl).pathname;
+      expect(uploadPath).toMatch(/^\/api\/storage\/dev-upload\/[0-9a-f-]+$/i);
+
+      const putRes = await head.agent
+        .put(uploadPath)
+        .set('Content-Type', 'application/octet-stream')
+        .send(payload)
+        .expect(200);
+
+      expect(typeof putRes.body.id).toBe('string');
+      expect(putRes.body.size).toBe(12);
+
+      const completed = (
+        await head.agent
+          .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+          .send({ providerFileId: putRes.body.id as string })
+          .expect(201)
+      ).body as AttachmentDto;
+
+      expect(completed.name).toBe('A001.mp4');
+      expect(completed.relativePath).toBe('День 1/Камера A/A001.mp4');
+      expect(completed.sizeBytes).toBe(12);
+      expect(completed.inboxItemId).toBe(inboxItem.id);
+      expect(completed.provider).toBe(StorageProvider.LOCAL_DEV);
+      expect(completed.providerFileId).toBe(putRes.body.id);
+
+      const downloaded = await head.agent
+        .get(`/api/storage/dev-files/${completed.providerFileId}`)
+        .buffer(true)
+        .parse(parseBinaryResponse)
+        .expect(200);
+
+      expect(Buffer.isBuffer(downloaded.body)).toBe(true);
+      expect((downloaded.body as Buffer).equals(payload)).toBe(true);
+
+      // Повторный вызов complete для той же одноразовой сессии должен вернуть 404.
+      const secondComplete = await head.agent
+        .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+        .send({})
+        .expect(404);
+      expect(secondComplete.body.code).toBe('UPLOAD_SESSION_NOT_FOUND');
+    });
+
+    it('поддерживает чанковую загрузку (308 Resume Incomplete -> 200 OK) и выдаёт собранный файл', async () => {
+      const fullPayload = Buffer.from('0123456789');
+      expect(fullPayload.length).toBe(10);
+
+      const session = (
+        await head.agent
+          .post(`/api/projects/${projectId}/attachments/upload-sessions`)
+          .send({
+            fileName: 'chunked.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: fullPayload.length,
+          })
+          .expect(201)
+      ).body as ResumableUploadSessionDto;
+
+      const uploadPath = new URL(session.uploadUrl).pathname;
+
+      const firstChunkRes = await head.agent
+        .put(uploadPath)
+        .set('Content-Type', 'application/octet-stream')
+        .set('Content-Range', 'bytes 0-3/10')
+        .send(Buffer.from('0123'))
+        .expect(308);
+
+      expect(firstChunkRes.headers['range']).toBe('bytes=0-3');
+
+      const secondChunkRes = await head.agent
+        .put(uploadPath)
+        .set('Content-Type', 'application/octet-stream')
+        .set('Content-Range', 'bytes 4-9/10')
+        .send(Buffer.from('456789'))
+        .expect(200);
+
+      expect(typeof secondChunkRes.body.id).toBe('string');
+      expect(secondChunkRes.body.size).toBe(10);
+
+      const completed = (
+        await head.agent
+          .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+          .send({})
+          .expect(201)
+      ).body as AttachmentDto;
+
+      expect(completed.sizeBytes).toBe(10);
+      expect(completed.providerFileId).toBe(secondChunkRes.body.id);
+
+      const downloaded = await head.agent
+        .get(`/api/storage/dev-files/${completed.providerFileId}`)
+        .buffer(true)
+        .parse(parseBinaryResponse)
+        .expect(200);
+
+      expect((downloaded.body as Buffer).toString('utf8')).toBe('0123456789');
+    });
+
+    it('блокирует path traversal в relativePath, cross-user IDOR на complete и поддерживает отмену DELETE', async () => {
+      // Path traversal в relativePath отклоняется с 400 VALIDATION.
+      const traversalRes = await head.agent
+        .post(`/api/projects/${projectId}/attachments/upload-sessions`)
+        .send({
+          fileName: 'evil.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 5,
+          relativePath: '../secret/evil.txt',
+        })
+        .expect(400);
+      expect(traversalRes.body.code).toBe('VALIDATION');
+
+      // Создаём валидную сессию от имени HEAD.
+      const session = (
+        await head.agent
+          .post(`/api/projects/${projectId}/attachments/upload-sessions`)
+          .send({
+            fileName: 'private.txt',
+            mimeType: 'text/plain',
+            sizeBytes: 5,
+          })
+          .expect(201)
+      ).body as ResumableUploadSessionDto;
+
+      // Cross-user IDOR: другой участник проекта (MEMBER) не может завершить чужую сессию.
+      const idorRes = await member.agent
+        .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+        .send({})
+        .expect(404);
+      expect(idorRes.body.code).toBe('UPLOAD_SESSION_NOT_FOUND');
+
+      // Отмена сессии через DELETE возвращает 204, после чего complete возвращает 404.
+      await head.agent
+        .delete(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}`)
+        .expect(204);
+
+      const afterAbortRes = await head.agent
+        .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+        .send({})
+        .expect(404);
+      expect(afterAbortRes.body.code).toBe('UPLOAD_SESSION_NOT_FOUND');
     });
   });
 });
