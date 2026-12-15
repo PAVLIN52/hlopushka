@@ -48,9 +48,6 @@ test.describe('Инкремент 003 — Google Диск, «Пачка» мат
     await expect(createDialog).toBeVisible();
     await createDialog.getByTestId('material-title-input').fill('Правки заказчика по монтажу');
     await createDialog
-      .getByTestId('material-summary-input')
-      .fill('Убрать два дубля и добавить логотип в концовку.');
-    await createDialog
       .getByTestId('material-external-url-input')
       .fill('https://drive.google.com/file/d/client-notes/view');
     await createDialog.getByTestId('material-external-link-name-input').fill('client-notes.pdf');
