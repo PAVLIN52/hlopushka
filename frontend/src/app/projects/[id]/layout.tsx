@@ -23,7 +23,7 @@ function formatDueDate(dueDate: string): string {
   }).format(new Date(year, month - 1, day));
 }
 
-/** Общий layout проекта: шапка, дата сдачи, вкладки «Доска», «Календарь» и «Участники», обработка 403/404. */
+/** Общий layout проекта: шапка, дата сдачи, вкладки «Доска», «Календарь», «Материалы» и «Участники», обработка 403/404. */
 export default function ProjectLayout({ children }: { children: ReactNode }) {
   const params = useParams<{ id: string }>();
   const pathname = usePathname();
@@ -87,9 +87,11 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
   const project = projectQuery.data;
   const boardHref = `/projects/${project.id}/board`;
   const calendarHref = `/projects/${project.id}/calendar`;
+  const materialsHref = `/projects/${project.id}/materials`;
   const membersHref = `/projects/${project.id}/members`;
   const isBoardActive = pathname === boardHref || pathname.startsWith(`${boardHref}/`);
   const isCalendarActive = pathname === calendarHref || pathname.startsWith(`${calendarHref}/`);
+  const isMaterialsActive = pathname === materialsHref || pathname.startsWith(`${materialsHref}/`);
   const isMembersActive = pathname === membersHref || pathname.startsWith(`${membersHref}/`);
 
   return (
@@ -139,6 +141,17 @@ export default function ProjectLayout({ children }: { children: ReactNode }) {
             }
           >
             Календарь
+          </Link>
+          <Link
+            href={materialsHref}
+            aria-current={isMaterialsActive ? 'page' : undefined}
+            className={
+              isMaterialsActive
+                ? 'border-b-2 border-primary px-3 py-2 text-sm font-medium text-foreground'
+                : 'border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground'
+            }
+          >
+            Материалы
           </Link>
           <Link
             href={membersHref}

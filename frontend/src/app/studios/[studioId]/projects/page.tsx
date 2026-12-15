@@ -1,6 +1,6 @@
 'use client';
 
-import { CalendarDays, FolderKanban, Users } from 'lucide-react';
+import { CalendarDays, FolderKanban, Plug, Users } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect } from 'react';
@@ -118,6 +118,13 @@ export default function StudioProjectsPage() {
         >
           <Users className="size-4" />
           Сотрудники
+        </Link>
+        <Link
+          href={`/studios/${studio.id}/integrations`}
+          className="inline-flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <Plug className="size-4" />
+          Интеграции
         </Link>
       </nav>
 

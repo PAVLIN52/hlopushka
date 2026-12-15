@@ -21,7 +21,7 @@ export async function resetDatabase(app: INestApplication): Promise<void> {
   await app
     .get(PrismaService)
     .$executeRawUnsafe(
-      'TRUNCATE "ProjectEventParticipant", "ProjectEvent", "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE',
+      'TRUNCATE "Attachment", "InboxItem", "StudioStorageConnection", "ProjectEventParticipant", "ProjectEvent", "Task", "ProjectMember", "Project", "StudioMember", "Studio", "RefreshSession", "User" CASCADE',
     );
 }
 

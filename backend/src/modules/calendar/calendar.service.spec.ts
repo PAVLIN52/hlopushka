@@ -30,6 +30,9 @@ function createConfig(publicApiUrl = 'https://app.hlopushka.ru/api'): AppConfig 
     frontendOrigin: 'http://localhost:3000',
     publicApiUrl,
     smtp: null,
+    encryptionKey: 'test-encryption-key-0123456789abcdef',
+    storageMaxUploadBytes: 50 * 1024 * 1024,
+    googleDrive: null,
     isProduction: false,
   };
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Trash2 } from 'lucide-react';
+import { AlertTriangle, Paperclip, Trash2 } from 'lucide-react';
 import { useMemo, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 
@@ -11,6 +11,7 @@ import {
   STAGE_LABELS,
   STAGE_ORDER,
   TaskType,
+  type AttachmentDto,
   type CreateTaskDto,
   type TaskDto,
   type UpdateTaskDto,
@@ -40,8 +41,10 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 
 import { FormField } from '@/components/auth/form-field';
+import { AttachmentList } from '@/components/materials/attachment-list';
 import { toFieldErrors } from '@/features/auth/field-errors';
 import { useCreateTask, useDeleteTask, useUpdateTask } from '@/features/board/use-board';
+import { useProjectAttachments } from '@/features/materials/use-attachments';
 import { useProjectMembers } from '@/features/projects/use-project-members';
 import { ApiRequestError } from '@/lib/api-client';
 
@@ -129,6 +132,12 @@ export function TaskDialog({
   const canRenderForm = canManageTasks && (mode === 'create' || Boolean(task));
   const formKey = `${mode}-${task?.id ?? 'new'}-${initialStage ?? Stage.TODO}-${canManageTasks ? 'edit' : 'view'}`;
 
+  const attachmentsQuery = useProjectAttachments(
+    open && task ? projectId : undefined,
+    task ? { taskId: task.id } : undefined,
+  );
+  const taskAttachments = attachmentsQuery.data ?? [];
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -136,7 +145,12 @@ export function TaskDialog({
         className="max-h-[90vh] overflow-y-auto sm:max-w-lg"
       >
         {open && isReadOnly && task && (
-          <TaskReadOnlyContent task={task} />
+          <TaskReadOnlyContent
+            projectId={projectId}
+            task={task}
+            attachments={taskAttachments}
+            isAttachmentsLoading={attachmentsQuery.isLoading}
+          />
         )}
         {open && canRenderForm && (
           <TaskFormContent
@@ -147,6 +161,8 @@ export function TaskDialog({
             task={task ?? null}
             initialStage={initialStage}
             canManageTasks={canManageTasks}
+            attachments={taskAttachments}
+            isAttachmentsLoading={attachmentsQuery.isLoading}
             onClose={() => onOpenChange(false)}
           />
         )}
@@ -155,8 +171,59 @@ export function TaskDialog({
   );
 }
 
+/** Раздел вложений внутри карточки существующей задачи. */
+function TaskAttachmentsSection({
+  projectId,
+  taskId,
+  attachments,
+  canEdit,
+  isLoading,
+}: {
+  projectId: string;
+  taskId: string;
+  attachments: AttachmentDto[];
+  canEdit: boolean;
+  isLoading: boolean;
+}) {
+  return (
+    <div data-testid="task-attachments-section" className="grid gap-2.5 border-t pt-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Paperclip className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          <span className="text-xs font-medium text-muted-foreground">Вложения</span>
+          {attachments.length > 0 && (
+            <Badge variant="secondary" className="h-5 px-1.5 text-[11px]">
+              {attachments.length}
+            </Badge>
+          )}
+        </div>
+        {isLoading && <span className="text-xs text-muted-foreground">Загрузка…</span>}
+      </div>
+
+      <AttachmentList
+        projectId={projectId}
+        taskId={taskId}
+        attachments={attachments}
+        canUpload={true}
+        canDelete={canEdit}
+        compact
+      />
+    </div>
+  );
+}
+
 /** Режим только чтения для сотрудника студии (без полей редактирования и кнопок изменения). */
-function TaskReadOnlyContent({ task }: { task: TaskDto }) {
+function TaskReadOnlyContent({
+  projectId,
+  task,
+  attachments,
+  isAttachmentsLoading,
+}: {
+  projectId: string;
+  task: TaskDto;
+  attachments: AttachmentDto[];
+  isAttachmentsLoading: boolean;
+}) {
   return (
     <>
       <DialogHeader>
@@ -211,6 +278,14 @@ function TaskReadOnlyContent({ task }: { task: TaskDto }) {
             <p className="text-sm text-muted-foreground">Без описания</p>
           )}
         </div>
+
+        <TaskAttachmentsSection
+          projectId={projectId}
+          taskId={task.id}
+          attachments={attachments}
+          canEdit={false}
+          isLoading={isAttachmentsLoading}
+        />
       </div>
 
       <DialogFooter>
@@ -227,6 +302,8 @@ interface TaskFormContentProps {
   task: TaskDto | null;
   initialStage?: Stage;
   canManageTasks: boolean;
+  attachments: AttachmentDto[];
+  isAttachmentsLoading: boolean;
   onClose: () => void;
 }
 
@@ -238,6 +315,8 @@ function TaskFormContent({
   task,
   initialStage,
   canManageTasks,
+  attachments,
+  isAttachmentsLoading,
   onClose,
 }: TaskFormContentProps) {
   const queryClient = useQueryClient();
@@ -586,6 +665,16 @@ function TaskFormContent({
             <p className="text-sm text-destructive">{fields.description}</p>
           )}
         </div>
+
+        {isEdit && task && (
+          <TaskAttachmentsSection
+            projectId={projectId}
+            taskId={task.id}
+            attachments={attachments}
+            canEdit={canManageTasks}
+            isLoading={isAttachmentsLoading}
+          />
+        )}
 
         {isEdit && task && canManageTasks && confirmingDelete && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2">

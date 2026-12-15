@@ -10,14 +10,24 @@ export interface ISmtpConfig {
   from: string;
 }
 
+/** Настройки OAuth2 для подключения Google Диска студии. */
+export interface IGoogleDriveConfig {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+}
+
 /** Проверенная конфигурация приложения. */
 export interface AppConfig {
   port: number;
   databaseUrl: string;
   jwtAccessSecret: string;
   jwtRefreshSecret: string;
+  encryptionKey: string;
   frontendOrigin: string;
   publicApiUrl: string;
+  storageMaxUploadBytes: number;
+  googleDrive: IGoogleDriveConfig | null;
   smtp: ISmtpConfig | null;
   isProduction: boolean;
 }
@@ -26,6 +36,40 @@ const MIN_SECRET_LENGTH = 32;
 const DEFAULT_PORT = 4000;
 const DEFAULT_SMTP_PORT = 587;
 const DEFAULT_SMTP_FROM = 'Хлопушка <noreply@hlopushka.local>';
+const DEFAULT_STORAGE_MAX_UPLOAD_MB = 50;
+const BYTES_PER_MIB = 1024 * 1024;
+
+/** Разбирает необязательную конфигурацию Google Drive OAuth2; при неполных данных возвращает `null`. */
+function parseGoogleDriveConfig(
+  env: NodeJS.ProcessEnv,
+  publicApiUrl: string,
+): IGoogleDriveConfig | null {
+  const clientId = env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) return null;
+
+  const rawRedirectUri = env.GOOGLE_REDIRECT_URI?.trim();
+  const redirectUri =
+    rawRedirectUri && rawRedirectUri.length > 0
+      ? rawRedirectUri
+      : `${publicApiUrl}/storage/google/callback`;
+
+  return { clientId, clientSecret, redirectUri };
+}
+
+/** Разбирает ограничение размера загружаемого файла в байтах. */
+function parseStorageMaxUploadBytes(env: NodeJS.ProcessEnv): number {
+  const rawMaxUploadMb = env.STORAGE_MAX_UPLOAD_MB?.trim();
+  const maxUploadMb = rawMaxUploadMb ? Number(rawMaxUploadMb) : DEFAULT_STORAGE_MAX_UPLOAD_MB;
+  if (!Number.isFinite(maxUploadMb)) {
+    throw new ValidationException(
+      'STORAGE_MAX_UPLOAD_MB должен быть конечным числом',
+      'STORAGE_MAX_UPLOAD_MB',
+      ErrorCodes.VALIDATION,
+    );
+  }
+  return Math.max(1, maxUploadMb) * BYTES_PER_MIB;
+}
 
 /** Разбирает необязательную конфигурацию SMTP; при пустом `SMTP_HOST` возвращает `null`. */
 function parseSmtpConfig(env: NodeJS.ProcessEnv): ISmtpConfig | null {
@@ -84,6 +128,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     return value;
   };
 
+  const jwtAccessSecret = secret('JWT_ACCESS_SECRET');
+  const rawEncryptionKey = env.APP_ENCRYPTION_KEY?.trim();
+  if (rawEncryptionKey && rawEncryptionKey.length < MIN_SECRET_LENGTH) {
+    throw new ValidationException(
+      `APP_ENCRYPTION_KEY должен быть не короче ${MIN_SECRET_LENGTH} символов`,
+      'APP_ENCRYPTION_KEY',
+      ErrorCodes.VALIDATION,
+    );
+  }
+  const encryptionKey = rawEncryptionKey || jwtAccessSecret;
+
   const port = Number(env.PORT ?? DEFAULT_PORT);
   const rawPublicApiUrl = env.APP_PUBLIC_API_URL?.trim();
   const publicApiUrl = (
@@ -93,10 +148,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     port,
     databaseUrl: required('DATABASE_URL'),
-    jwtAccessSecret: secret('JWT_ACCESS_SECRET'),
+    jwtAccessSecret,
     jwtRefreshSecret: secret('JWT_REFRESH_SECRET'),
+    encryptionKey,
     frontendOrigin: env.FRONTEND_ORIGIN ?? 'http://localhost:3000',
     publicApiUrl,
+    storageMaxUploadBytes: parseStorageMaxUploadBytes(env),
+    googleDrive: parseGoogleDriveConfig(env, publicApiUrl),
     smtp: parseSmtpConfig(env),
     isProduction: env.NODE_ENV === 'production',
   };

@@ -16,7 +16,18 @@
  * Пароль у всех демо-пользователей одинаковый: DEMO_PASSWORD ниже.
  * Только для локальной базы — не используйте эти данные нигде ещё.
  */
-import { Prisma, Priority, PrismaClient, RsvpStatus, Stage, StudioRole, TaskType } from '@prisma/client';
+import {
+  InboxSource,
+  InboxStatus,
+  Prisma,
+  Priority,
+  PrismaClient,
+  RsvpStatus,
+  Stage,
+  StorageProvider,
+  StudioRole,
+  TaskType,
+} from '@prisma/client';
 import * as argon2 from 'argon2';
 import { generateNKeysBetween } from 'fractional-indexing';
 
@@ -185,6 +196,47 @@ const CLIP_EVENTS: DemoEvent[] = [
   },
 ];
 
+/** Материал в «Пачке» демо-проекта. */
+interface DemoInboxItem {
+  title: string;
+  summary: string;
+  rawText?: string;
+  source: InboxSource;
+  status: InboxStatus;
+  sender?: string;
+  attachment?: {
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    webViewLink: string;
+  };
+}
+
+const CLIP_INBOX_ITEMS: DemoInboxItem[] = [
+  {
+    title: 'Референсы по свету и цвету от режиссёра',
+    summary: 'Подборка кадров для студийных сцен и пожелания по контрасту.',
+    rawText: 'Нужен тёплый контровой свет и мягкий дым на общих планах.',
+    source: InboxSource.MANUAL,
+    status: InboxStatus.NEW,
+    sender: 'Режиссёр',
+    attachment: {
+      name: 'lighting-references.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 4_820_000,
+      webViewLink: 'https://drive.google.com/file/d/demo-lighting-refs/view',
+    },
+  },
+  {
+    title: 'Таймкоды правок по черновому монтажу',
+    summary: 'Комментарии продюсера к первому куплету и перебивкам.',
+    rawText: '00:14 — подрезать паузу на 6 кадров; 00:42 — заменить крупный план солиста.',
+    source: InboxSource.MANUAL,
+    status: InboxStatus.FILED,
+    sender: 'Аня',
+  },
+];
+
 /** Дата через `days` дней от сегодня, в указанный час UTC. */
 function dateAtHourUtc(days: number, hourUtc: number): Date {
   const date = new Date();
@@ -236,6 +288,7 @@ interface DemoProject {
   dueInDays: number;
   tasks: DemoTask[];
   events?: DemoEvent[];
+  inboxItems?: DemoInboxItem[];
 }
 
 /**
@@ -320,6 +373,38 @@ async function createProject(
       },
     });
   }
+
+  for (const item of project.inboxItems ?? []) {
+    const createdItem = await tx.inboxItem.create({
+      data: {
+        studioId,
+        projectId: created.id,
+        source: item.source,
+        title: item.title,
+        summary: item.summary,
+        rawText: item.rawText ?? null,
+        sender: item.sender ?? null,
+        status: item.status,
+        createdById: users.anya,
+      },
+    });
+
+    if (item.attachment) {
+      await tx.attachment.create({
+        data: {
+          projectId: created.id,
+          inboxItemId: createdItem.id,
+          provider: StorageProvider.EXTERNAL_LINK,
+          providerFileId: `demo-${createdItem.id}`,
+          name: item.attachment.name,
+          mimeType: item.attachment.mimeType,
+          sizeBytes: BigInt(item.attachment.sizeBytes),
+          webViewLink: item.attachment.webViewLink,
+          uploadedById: users.anya,
+        },
+      });
+    }
+  }
 }
 
 async function main(): Promise<void> {
@@ -334,6 +419,7 @@ async function main(): Promise<void> {
         dueInDays: 14,
         tasks: CLIP_TASKS,
         events: CLIP_EVENTS,
+        inboxItems: CLIP_INBOX_ITEMS,
       },
     ];
     if (big) {
