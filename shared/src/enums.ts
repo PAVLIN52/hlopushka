@@ -11,34 +11,28 @@ export enum StudioRole {
   MEMBER = 'MEMBER',
 }
 
-/** Этап производства (колонка доски). Порядок значим. */
+/** Этап задачи (колонка канбан-доски). Порядок значим. */
 export enum Stage {
-  PREPRODUCTION = 'PREPRODUCTION',
-  SHOOTING = 'SHOOTING',
-  EDITING = 'EDITING',
-  COLOR = 'COLOR',
-  SOUND = 'SOUND',
-  DELIVERY = 'DELIVERY',
+  TODO = 'TODO',
+  IN_PROGRESS = 'IN_PROGRESS',
+  DONE = 'DONE',
+  REVISIONS = 'REVISIONS',
 }
 
-/** Этапы в порядке следования на доске. */
+/** Колонки в порядке следования на доске. */
 export const STAGE_ORDER: readonly Stage[] = [
-  Stage.PREPRODUCTION,
-  Stage.SHOOTING,
-  Stage.EDITING,
-  Stage.COLOR,
-  Stage.SOUND,
-  Stage.DELIVERY,
+  Stage.TODO,
+  Stage.IN_PROGRESS,
+  Stage.DONE,
+  Stage.REVISIONS,
 ];
 
-/** Русские названия этапов для сообщений и интерфейса. */
+/** Русские названия колонок для сообщений и интерфейса. */
 export const STAGE_LABELS: Readonly<Record<Stage, string>> = {
-  [Stage.PREPRODUCTION]: 'Препродакшн',
-  [Stage.SHOOTING]: 'Съёмка',
-  [Stage.EDITING]: 'Монтаж',
-  [Stage.COLOR]: 'Цвет',
-  [Stage.SOUND]: 'Звук',
-  [Stage.DELIVERY]: 'Сдача',
+  [Stage.TODO]: 'Сделать',
+  [Stage.IN_PROGRESS]: 'В процессе',
+  [Stage.DONE]: 'Готово',
+  [Stage.REVISIONS]: 'На правки',
 };
 
 /** Тип задачи. */

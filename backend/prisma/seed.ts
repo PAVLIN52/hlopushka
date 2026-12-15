@@ -31,14 +31,7 @@ const DEMO_USERS = {
 type DemoUserKey = keyof typeof DEMO_USERS;
 
 /** Порядок колонок доски (как `STAGE_ORDER` в shared). */
-const STAGES: readonly Stage[] = [
-  Stage.PREPRODUCTION,
-  Stage.SHOOTING,
-  Stage.EDITING,
-  Stage.COLOR,
-  Stage.SOUND,
-  Stage.DELIVERY,
-];
+const STAGES: readonly Stage[] = [Stage.TODO, Stage.IN_PROGRESS, Stage.DONE, Stage.REVISIONS];
 
 const STUDIO_NAME = 'Кадр';
 const CLIP_TITLE = 'Клип';
@@ -63,7 +56,7 @@ const CLIP_TASKS: DemoTask[] = [
     title: 'Утвердить сценарий клипа',
     description: 'Согласовать с группой раскадровку и список сцен.',
     type: TaskType.OTHER,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.HIGH,
     assignee: 'anya',
     deadlineInDays: -2,
@@ -71,7 +64,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Найти локацию для съёмки',
     type: TaskType.SHOOTING,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.MEDIUM,
     assignee: 'borya',
     deadlineInDays: 3,
@@ -79,7 +72,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Составить график съёмочных дней',
     type: TaskType.OTHER,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.LOW,
     assignee: 'anya',
     deadlineInDays: null,
@@ -88,7 +81,7 @@ const CLIP_TASKS: DemoTask[] = [
     title: 'Снять интервью с солистом',
     description: 'Две камеры, петличка и запасной рекордер.',
     type: TaskType.SHOOTING,
-    stage: Stage.SHOOTING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.CRITICAL,
     assignee: 'borya',
     deadlineInDays: -1,
@@ -96,7 +89,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Отснять перебивки в студии',
     type: TaskType.SHOOTING,
-    stage: Stage.SHOOTING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.MEDIUM,
     assignee: 'borya',
     deadlineInDays: 5,
@@ -104,7 +97,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Черновой монтаж первого куплета',
     type: TaskType.EDITING,
-    stage: Stage.EDITING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.HIGH,
     assignee: 'borya',
     deadlineInDays: 7,
@@ -112,7 +105,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Собрать графику для заставки',
     type: TaskType.GRAPHICS,
-    stage: Stage.EDITING,
+    stage: Stage.REVISIONS,
     priority: Priority.LOW,
     assignee: null,
     deadlineInDays: 10,
@@ -120,7 +113,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Цветокоррекция студийных сцен',
     type: TaskType.COLOR,
-    stage: Stage.COLOR,
+    stage: Stage.REVISIONS,
     priority: Priority.MEDIUM,
     assignee: null,
     deadlineInDays: 12,
@@ -128,16 +121,16 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Свести звук с фонограммой',
     type: TaskType.SOUND,
-    stage: Stage.SOUND,
+    stage: Stage.DONE,
     priority: Priority.HIGH,
     assignee: null,
     deadlineInDays: 12,
   },
   {
     title: 'Финальный мастер для площадок',
-    description: 'Дедлайн прошёл, но задача уже в «Сдаче» — просроченной не считается (FR-015).',
+    description: 'Дедлайн прошёл, но задача уже в «Готово» — просроченной не считается (FR-015).',
     type: TaskType.OTHER,
-    stage: Stage.DELIVERY,
+    stage: Stage.DONE,
     priority: Priority.CRITICAL,
     assignee: 'anya',
     deadlineInDays: -3,

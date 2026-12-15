@@ -18,12 +18,10 @@ enum StudioRole {
 
 /// Порядок значений совпадает с порядком колонок доски.
 enum Stage {
-  PREPRODUCTION
-  SHOOTING
-  EDITING
-  COLOR
-  SOUND
-  DELIVERY
+  TODO
+  IN_PROGRESS
+  DONE
+  REVISIONS
 }
 
 enum TaskType {
