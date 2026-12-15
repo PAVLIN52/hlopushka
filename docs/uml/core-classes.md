@@ -548,3 +548,60 @@ classDiagram
     IcsFeedExportStrategy ..> CalendarEventIterator : сортирует события
     CalendarExporter o--> ICalendarExportStrategy : делегирует экспорт
 ```
+
+---
+
+## 8. Паттерн Proxy — кэширование метаданных папок облачного хранилища (`backend/src/core/patterns/proxy`)
+
+В инкременте `003-storage-inbox` реализован паттерн **Proxy** (**Принцип V**): `StorageFolderCacheProxy` реализует общий интерфейс `IStorageFolderResolver` и оборачивает реальный резолвер папок облачного хранилища (`GoogleDriveStorageProvider` и `LocalDevStorageProvider`). Прокси кэширует `folderId` с настраиваемым TTL, дедуплицирует параллельные запросы одного ключа (защищая от дублирования папок при одновременных загрузках), не кэширует ошибки и освобождает ресурсы в `dispose()` (**Принцип IV**).
+
+```mermaid
+classDiagram
+    class IStorageFolderMeta {
+        <<interface>>
+        +string folderId
+        +string name
+        +string? webViewLink
+    }
+
+    class IStorageFolderResolver {
+        <<interface>>
+        +resolveFolder(key: string) Promise~IStorageFolderMeta~
+        +dispose() void
+    }
+
+    class StorageFolderCacheProxy {
+        -IStorageFolderResolver realResolver
+        -number ttlMs
+        -Map~string, CacheEntry~ cache
+        -Map~string, Promise~ inFlight
+        +number size
+        +resolveFolder(key: string) Promise~IStorageFolderMeta~
+        +invalidate(key: string) void
+        +invalidatePrefix(prefix: string) void
+        +clear() void
+        +dispose() void
+    }
+
+    class GoogleDriveStorageProvider {
+        <<infrastructure>>
+        +ensureProjectFolder(input) Promise~IStorageFolderMeta~
+        +uploadFile(input) Promise~IUploadedFileResult~
+        +deleteFile(fileId, credentials) Promise~void~
+        +dispose() void
+    }
+
+    class LocalDevStorageProvider {
+        <<infrastructure>>
+        +ensureProjectFolder(input) Promise~IStorageFolderMeta~
+        +uploadFile(input) Promise~IUploadedFileResult~
+        +deleteFile(fileId, credentials) Promise~void~
+        +dispose() void
+    }
+
+    IStorageFolderResolver <|.. StorageFolderCacheProxy
+    StorageFolderCacheProxy o--> IStorageFolderResolver : делегирует при cache miss
+    StorageFolderCacheProxy ..> IStorageFolderMeta
+    GoogleDriveStorageProvider *-- StorageFolderCacheProxy : использует кэш папок
+    LocalDevStorageProvider *-- StorageFolderCacheProxy : использует кэш папок
+```
