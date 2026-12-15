@@ -12,6 +12,6 @@ export class ShootingTaskCreator extends TaskCreator<Task, ITaskData> {
   }
 
   protected defaultStage(): Stage {
-    return Stage.PREPRODUCTION;
+    return Stage.TODO;
   }
 }

@@ -126,8 +126,8 @@ describe('BoardsService (история команд, изоляция, TTL и d
   beforeEach(() => {
     repo = new FakeTasksRepository();
     mover = new FakeTaskMover();
-    mover.seed(makeTaskDto(TASK_1, Stage.PREPRODUCTION, 'a0', 0));
-    mover.seed(makeTaskDto(TASK_2, Stage.SHOOTING, 'a0', 0));
+    mover.seed(makeTaskDto(TASK_1, Stage.TODO, 'a0', 0));
+    mover.seed(makeTaskDto(TASK_2, Stage.IN_PROGRESS, 'a0', 0));
     service = new BoardsService(
       repo as unknown as TasksRepository,
       mover as unknown as TasksService,
@@ -151,10 +151,10 @@ describe('BoardsService (история команд, изоляция, TTL и d
 
       const moved = await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
-      expect(moved.task.stage).toBe(Stage.SHOOTING);
+      expect(moved.task.stage).toBe(Stage.IN_PROGRESS);
       expect(moved.task.version).toBe(1);
       expect(moved.history).toEqual({ canUndo: true, canRedo: false });
       expect(service.historyState(USER_ANYA, PROJECT_A)).toEqual({
@@ -169,7 +169,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('нормализует регистр UUID при поиске истории', async () => {
       await service.moveTask(PROJECT_A.toUpperCase(), TASK_1, USER_ANYA.toUpperCase(), {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       expect(service.historyState(USER_ANYA.toLowerCase(), PROJECT_A.toLowerCase())).toEqual({
@@ -183,7 +183,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('разные пользователи имеют независимые истории в одном проекте', async () => {
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       expect(service.historyState(USER_ANYA, PROJECT_A)).toEqual({
@@ -206,7 +206,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('истории одного пользователя в разных проектах не смешиваются', async () => {
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       expect(service.historyState(USER_ANYA, PROJECT_A)).toEqual({
@@ -224,18 +224,18 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('выполняет отмену и повтор, восстанавливая этап, ранг и состояние истории', async () => {
       const moved = await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
       const movedRank = moved.task.rank;
 
       const undone = await service.undo(PROJECT_A, USER_ANYA);
-      expect(undone.task.stage).toBe(Stage.PREPRODUCTION);
+      expect(undone.task.stage).toBe(Stage.TODO);
       expect(undone.task.rank).toBe('a0');
       expect(undone.task.version).toBe(2);
       expect(undone.history).toEqual({ canUndo: false, canRedo: true });
 
       const redone = await service.redo(PROJECT_A, USER_ANYA);
-      expect(redone.task.stage).toBe(Stage.SHOOTING);
+      expect(redone.task.stage).toBe(Stage.IN_PROGRESS);
       expect(redone.task.rank).toBe(movedRank);
       expect(redone.task.version).toBe(3);
       expect(redone.history).toEqual({ canUndo: true, canRedo: false });
@@ -254,7 +254,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('выбрасывает NOTHING_TO_UNDO после исчерпания стека и NOTHING_TO_REDO без отмен', async () => {
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       await expect(service.redo(PROJECT_A, USER_ANYA)).rejects.toMatchObject({
@@ -271,11 +271,11 @@ describe('BoardsService (история команд, изоляция, TTL и d
     it('сериализует два одновременных undo по одному ключу без повреждения истории', async () => {
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
       await service.moveTask(PROJECT_A, TASK_2, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.EDITING,
+        toStage: Stage.DONE,
       });
 
       let inFlight = 0;
@@ -299,11 +299,11 @@ describe('BoardsService (история команд, изоляция, TTL и d
 
       expect(maxConcurrent).toBe(1);
       expect(firstUndo.task.id).toBe(TASK_2);
-      expect(firstUndo.task.stage).toBe(Stage.SHOOTING);
+      expect(firstUndo.task.stage).toBe(Stage.IN_PROGRESS);
       expect(firstUndo.history).toEqual({ canUndo: true, canRedo: true });
 
       expect(secondUndo.task.id).toBe(TASK_1);
-      expect(secondUndo.task.stage).toBe(Stage.PREPRODUCTION);
+      expect(secondUndo.task.stage).toBe(Stage.TODO);
       expect(secondUndo.history).toEqual({ canUndo: false, canRedo: true });
     });
 
@@ -315,7 +315,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
       await expect(
         service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
           expectedVersion: 0,
-          toStage: Stage.SHOOTING,
+          toStage: Stage.IN_PROGRESS,
         }),
       ).rejects.toThrow(ValidationException);
 
@@ -336,14 +336,14 @@ describe('BoardsService (история команд, изоляция, TTL и d
       nowSpy.mockReturnValue(baseTime);
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       // Боря активен спустя час после Ани.
       nowSpy.mockReturnValue(baseTime + HISTORY_TTL_MS / 2);
       await service.moveTask(PROJECT_A, TASK_2, USER_BORYA, {
         expectedVersion: 0,
-        toStage: Stage.EDITING,
+        toStage: Stage.DONE,
       });
 
       // Прошло ровно 2 часа с активности Ани (и 1 час с активности Бори).
@@ -370,7 +370,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
       nowSpy.mockReturnValue(baseTime);
       await service.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
 
       nowSpy.mockReturnValue(baseTime + HISTORY_TTL_MS);
@@ -393,7 +393,7 @@ describe('BoardsService (история команд, изоляция, TTL и d
 
       await localService.moveTask(PROJECT_A, TASK_1, USER_ANYA, {
         expectedVersion: 0,
-        toStage: Stage.SHOOTING,
+        toStage: Stage.IN_PROGRESS,
       });
       expect(localService.historyState(USER_ANYA, PROJECT_A)).toEqual({
         canUndo: true,

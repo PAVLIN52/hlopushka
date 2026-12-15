@@ -2,7 +2,7 @@ import { Stage } from '@hlopushka/shared';
 
 import { StageIterator } from '@/core/iterators';
 
-/** State. Определяет доступные переходы с текущего этапа производства. */
+/** State. Определяет доступные переходы с текущего этапа задачи. */
 export abstract class StageState {
   /** Этап, правила которого представляет состояние. */
   public abstract readonly stage: Stage;
@@ -11,10 +11,7 @@ export abstract class StageState {
   public allowedTransitions(): Stage[] {
     const earlier = [...new StageIterator(this.stage, 'backward')].slice(1).reverse();
     const later = [...new StageIterator(this.stage, 'forward')].slice(1);
-    return [
-      ...earlier,
-      ...later.filter((stage) => stage !== Stage.DELIVERY || this.canAdvanceToDelivery()),
-    ];
+    return [...earlier, ...later].filter((target) => this.canMoveTo(target));
   }
 
   /** Учитывает допустимые переходы и перестановку карточки в её текущей колонке. */
@@ -22,8 +19,6 @@ export abstract class StageState {
     return target === this.stage || this.allowedTransitions().includes(target);
   }
 
-  /** Определяет, можно ли перевести карточку на сдачу. */
-  protected canAdvanceToDelivery(): boolean {
-    return false;
-  }
+  /** Проверяет, разрешён ли переход с текущего этапа в указанную колонку. */
+  protected abstract canMoveTo(target: Stage): boolean;
 }

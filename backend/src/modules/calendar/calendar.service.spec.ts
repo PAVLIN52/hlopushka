@@ -225,7 +225,7 @@ describe('CalendarService — персональная webcal://-подписк�
             id: 'task-1',
             title: 'Черновой монтаж',
             description: 'Собрать первую сборку по раскадровке',
-            stage: Stage.EDITING,
+            stage: Stage.IN_PROGRESS,
             deadline: new Date('2026-12-11T15:00:00.000Z'),
             version: 3,
             project: { id: 'proj-1', title: 'Реклама кофе' },
@@ -234,7 +234,7 @@ describe('CalendarService — персональная webcal://-подписк�
             id: 'task-2',
             title: 'Финальный рендер',
             description: null,
-            stage: Stage.DELIVERY,
+            stage: Stage.DONE,
             deadline: new Date('2026-12-15T12:00:00.000Z'),
             version: 1,
             project: { id: 'proj-2', title: 'Клип' },
@@ -277,7 +277,7 @@ describe('CalendarService — персональная webcal://-подписк�
       expect(lines).toContain('UID:task-task-1@hlopushka');
       expect(lines).toContain('SUMMARY:[Дедлайн · Реклама кофе] Черновой монтаж');
       expect(lines).toContain(
-        'DESCRIPTION:Проект: Реклама кофе\\nЭтап: Монтаж\\n\\nСобрать первую сборку по раскадровке',
+        'DESCRIPTION:Проект: Реклама кофе\\nЭтап: В процессе\\n\\nСобрать первую сборку по раскадровке',
       );
       expect(lines).toContain('DTSTART:20261211T150000Z');
       expect(lines).toContain('DTEND:20261211T153000Z');
@@ -286,7 +286,7 @@ describe('CalendarService — персональная webcal://-подписк�
       // Дедлайн задачи без описания
       expect(lines).toContain('UID:task-task-2@hlopushka');
       expect(lines).toContain('SUMMARY:[Дедлайн · Клип] Финальный рендер');
-      expect(lines).toContain('DESCRIPTION:Проект: Клип\\nЭтап: Сдача');
+      expect(lines).toContain('DESCRIPTION:Проект: Клип\\nЭтап: Готово');
       expect(lines).toContain('DTSTART:20261215T120000Z');
       expect(lines).toContain('DTEND:20261215T123000Z');
 

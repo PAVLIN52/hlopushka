@@ -107,7 +107,7 @@ function createTask(overrides: Partial<TaskDto> = {}): TaskDto {
     title: 'Смонтировать тизер',
     description: null,
     type: TaskType.EDITING,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.MEDIUM,
     rank: 'a0',
     assignee: null,
@@ -123,23 +123,23 @@ function createTask(overrides: Partial<TaskDto> = {}): TaskDto {
 
 describe('MoveTaskCommand', () => {
   it('перемещает задачу через execute() и возвращает исходные stage/rank в undo() с версией после переноса', async () => {
-    const initial = createTask({ stage: Stage.PREPRODUCTION, rank: 'a0', version: 1 });
+    const initial = createTask({ stage: Stage.TODO, rank: 'a0', version: 1 });
     const mover = new InMemoryTaskMover([initial]);
     const command = new MoveTaskCommand(mover, {
       projectId: 'proj-1',
       taskId: initial.id,
       actorId: 'user-1',
       expectedVersion: 1,
-      toStage: Stage.SHOOTING,
+      toStage: Stage.IN_PROGRESS,
     });
 
     const moved = await command.execute();
-    expect(moved.stage).toBe(Stage.SHOOTING);
+    expect(moved.stage).toBe(Stage.IN_PROGRESS);
     expect(moved.rank).toBe('r001');
     expect(moved.version).toBe(2);
 
     const undone = await command.undo();
-    expect(undone.stage).toBe(Stage.PREPRODUCTION);
+    expect(undone.stage).toBe(Stage.TODO);
     expect(undone.rank).toBe('a0');
     expect(undone.version).toBe(3);
     expect(mover.restoreCalls[0]).toEqual({
@@ -147,7 +147,7 @@ describe('MoveTaskCommand', () => {
       taskId: initial.id,
       actorId: 'user-1',
       expectedVersion: 2,
-      toStage: Stage.PREPRODUCTION,
+      toStage: Stage.TODO,
       rank: 'a0',
     });
   });
@@ -160,7 +160,7 @@ describe('MoveTaskCommand', () => {
       taskId: initial.id,
       actorId: 'user-1',
       expectedVersion: 1,
-      toStage: Stage.SHOOTING,
+      toStage: Stage.IN_PROGRESS,
     });
 
     await expect(command.undo()).rejects.toThrow(ValidationException);
@@ -170,14 +170,14 @@ describe('MoveTaskCommand', () => {
   });
 
   it('бросает ConflictException (TASK_VERSION_CONFLICT), если задача изменена извне перед undo()', async () => {
-    const initial = createTask({ stage: Stage.PREPRODUCTION, rank: 'a0', version: 1 });
+    const initial = createTask({ stage: Stage.TODO, rank: 'a0', version: 1 });
     const mover = new InMemoryTaskMover([initial]);
     const command = new MoveTaskCommand(mover, {
       projectId: 'proj-1',
       taskId: initial.id,
       actorId: 'user-1',
       expectedVersion: 1,
-      toStage: Stage.EDITING,
+      toStage: Stage.IN_PROGRESS,
     });
 
     await command.execute();
@@ -190,21 +190,21 @@ describe('MoveTaskCommand', () => {
   });
 
   it('SC-006: 10 перемещений одной задачи → 10 undo возвращают исходные stage/rank, 10 redo — конечные', async () => {
-    const initial = createTask({ stage: Stage.PREPRODUCTION, rank: 'a0', version: 1 });
+    const initial = createTask({ stage: Stage.TODO, rank: 'a0', version: 1 });
     const mover = new InMemoryTaskMover([initial]);
     const history = new CommandHistory<TaskDto>();
 
     const stages: Stage[] = [
-      Stage.SHOOTING,
-      Stage.EDITING,
-      Stage.COLOR,
-      Stage.SOUND,
-      Stage.DELIVERY,
-      Stage.COLOR,
-      Stage.EDITING,
-      Stage.SHOOTING,
-      Stage.SOUND,
-      Stage.DELIVERY,
+      Stage.IN_PROGRESS,
+      Stage.DONE,
+      Stage.REVISIONS,
+      Stage.TODO,
+      Stage.IN_PROGRESS,
+      Stage.REVISIONS,
+      Stage.IN_PROGRESS,
+      Stage.DONE,
+      Stage.REVISIONS,
+      Stage.DONE,
     ];
 
     let lastTask = initial;
@@ -221,7 +221,7 @@ describe('MoveTaskCommand', () => {
 
     const finalStage = lastTask.stage;
     const finalRank = lastTask.rank;
-    expect(finalStage).toBe(Stage.DELIVERY);
+    expect(finalStage).toBe(Stage.DONE);
     expect(finalRank).toBe('r010');
     expect(history.size).toBe(10);
 
@@ -245,7 +245,7 @@ describe('MoveTaskCommand', () => {
   });
 
   it('обновляет сохранённые before/after ранги, если restoreTaskPlacement скорректировал ранг из-за коллизии', async () => {
-    const initial = createTask({ stage: Stage.PREPRODUCTION, rank: 'a0', version: 1 });
+    const initial = createTask({ stage: Stage.TODO, rank: 'a0', version: 1 });
     const restoreCalls: RestoreTaskPlacementParams[] = [];
     let current: TaskDto = { ...initial };
 
@@ -269,7 +269,7 @@ describe('MoveTaskCommand', () => {
       taskId: initial.id,
       actorId: 'user-1',
       expectedVersion: 1,
-      toStage: Stage.SHOOTING,
+      toStage: Stage.IN_PROGRESS,
     });
 
     await command.execute();

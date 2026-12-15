@@ -2,21 +2,17 @@ import { Stage } from '@hlopushka/shared';
 
 import { ErrorCodes, ValidationException } from '@/core/exceptions';
 
-import { ColorState } from './color.state';
-import { DeliveryState } from './delivery.state';
-import { EditingState } from './editing.state';
-import { PreproductionState } from './preproduction.state';
-import { ShootingState } from './shooting.state';
-import { SoundState } from './sound.state';
+import { DoneState } from './done.state';
+import { InProgressState } from './in-progress.state';
+import { RevisionsState } from './revisions.state';
 import { StageState } from './stage.state';
+import { TodoState } from './todo.state';
 
 const states: Readonly<Record<Stage, StageState>> = {
-  PREPRODUCTION: new PreproductionState(),
-  SHOOTING: new ShootingState(),
-  EDITING: new EditingState(),
-  COLOR: new ColorState(),
-  SOUND: new SoundState(),
-  DELIVERY: new DeliveryState(),
+  [Stage.TODO]: new TodoState(),
+  [Stage.IN_PROGRESS]: new InProgressState(),
+  [Stage.DONE]: new DoneState(),
+  [Stage.REVISIONS]: new RevisionsState(),
 };
 
 /** State. Хранит текущий этап задачи и делегирует ему проверку перехода. */

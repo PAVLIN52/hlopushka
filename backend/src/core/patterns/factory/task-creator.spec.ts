@@ -11,7 +11,7 @@ class FakeTaskCreator extends TaskCreator<ITaskLike> {
   }
 
   protected defaultStage(): Stage {
-    return Stage.EDITING;
+    return Stage.TODO;
   }
 }
 
@@ -20,11 +20,11 @@ describe('TaskCreator и TaskCreatorRegistry', () => {
   const data = { id: 'task', type: TaskType.EDITING, deadline: null };
 
   it('подставляет этап по умолчанию', () => {
-    expect(creator.create(data)).toEqual({ ...data, stage: Stage.EDITING });
+    expect(creator.create(data)).toEqual({ ...data, stage: Stage.TODO });
   });
 
   it('сохраняет явно переданный этап', () => {
-    expect(creator.create({ ...data, stage: Stage.SOUND }).stage).toBe(Stage.SOUND);
+    expect(creator.create({ ...data, stage: Stage.IN_PROGRESS }).stage).toBe(Stage.IN_PROGRESS);
   });
 
   it('возвращает зарегистрированного создателя и отклоняет неизвестный тип', () => {

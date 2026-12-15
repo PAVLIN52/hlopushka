@@ -12,6 +12,6 @@ export class ColorTaskCreator extends TaskCreator<Task, ITaskData> {
   }
 
   protected defaultStage(): Stage {
-    return Stage.COLOR;
+    return Stage.TODO;
   }
 }

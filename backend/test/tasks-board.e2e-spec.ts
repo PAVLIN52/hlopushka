@@ -72,8 +72,8 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     const member = await signUp(app, 'Mover');
     await addToStudio(head, studioId, member);
     await connect(head, projectId, member);
-    const first = await createTask({ stage: Stage.EDITING });
-    const last = await createTask({ stage: Stage.EDITING });
+    const first = await createTask({ stage: Stage.IN_PROGRESS });
+    const last = await createTask({ stage: Stage.IN_PROGRESS });
     const task = await createTask();
     const url = `${taskUrl(task.id)}/move`;
 
@@ -81,43 +81,43 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
       .post(url)
       .send({
         expectedVersion: 0,
-        toStage: Stage.EDITING,
+        toStage: Stage.IN_PROGRESS,
         afterId: first.id,
         beforeId: last.id,
       })
       .expect(200);
     expect(moved.body).toMatchObject({
-      task: { id: task.id, stage: Stage.EDITING, version: 1 },
+      task: { id: task.id, stage: Stage.IN_PROGRESS, version: 1 },
       history: { canUndo: true, canRedo: false },
     });
-    const editingTasks = async () =>
+    const inProgressTasks = async () =>
       (await readBoard()).columns
-        .find(({ stage }) => stage === Stage.EDITING)
+        .find(({ stage }) => stage === Stage.IN_PROGRESS)
         ?.tasks.map(({ id }) => id);
-    expect(await editingTasks()).toEqual([first.id, task.id, last.id]);
+    expect(await inProgressTasks()).toEqual([first.id, task.id, last.id]);
 
-    await member.agent.post(url).send({ expectedVersion: 1, toStage: Stage.EDITING }).expect(200);
-    expect(await editingTasks()).toEqual([first.id, last.id, task.id]);
+    await member.agent.post(url).send({ expectedVersion: 1, toStage: Stage.IN_PROGRESS }).expect(200);
+    expect(await inProgressTasks()).toEqual([first.id, last.id, task.id]);
   });
 
   it('повторяет перенос с актуальной версией и заново проверяет исходный этап', async () => {
-    const task = await createTask({ stage: Stage.COLOR });
+    const task = await createTask({ stage: Stage.IN_PROGRESS });
     const url = `${taskUrl(task.id)}/move`;
     const move = (expectedVersion: number, toStage: Stage) =>
       head.agent.post(url).send({ expectedVersion, toStage });
 
-    await move(0, Stage.PREPRODUCTION).expect(200);
-    const denied = await move(0, Stage.DELIVERY).expect(400);
+    await move(0, Stage.TODO).expect(200);
+    const denied = await move(0, Stage.DONE).expect(400);
     expect(denied.body).toMatchObject({
       code: 'STAGE_TRANSITION_FORBIDDEN',
       value: {
-        from: Stage.PREPRODUCTION,
-        to: Stage.DELIVERY,
+        from: Stage.TODO,
+        to: Stage.DONE,
       },
     });
 
-    const retried = await move(0, Stage.SOUND).expect(200);
-    expect(retried.body.task).toMatchObject({ stage: Stage.SOUND, version: 2 });
+    const retried = await move(0, Stage.IN_PROGRESS).expect(200);
+    expect(retried.body.task).toMatchObject({ stage: Stage.IN_PROGRESS, version: 2 });
   });
 
   it('отказывает сотруднику без доступа к проекту и защищает карточки соседнего проекта', async () => {
@@ -125,8 +125,8 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     await addToStudio(head, studioId, outsider);
     const otherProject = await createProject(head, studioId, { title: 'Другой проект' });
     const task = await createTask();
-    const otherTask = await createTask({ stage: Stage.EDITING }, otherProject);
-    const move = { expectedVersion: 0, toStage: Stage.EDITING };
+    const otherTask = await createTask({ stage: Stage.IN_PROGRESS }, otherProject);
+    const move = { expectedVersion: 0, toStage: Stage.IN_PROGRESS };
 
     const denied = await outsider.agent
       .post(`${taskUrl(task.id)}/move`)
@@ -146,8 +146,8 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
   });
 
   it('сохраняет разные ранги при одновременных переносах в одну позицию', async () => {
-    const first = await createTask({ stage: Stage.EDITING });
-    const last = await createTask({ stage: Stage.EDITING });
+    const first = await createTask({ stage: Stage.IN_PROGRESS });
+    const last = await createTask({ stage: Stage.IN_PROGRESS });
     const tasks = await Promise.all([createTask(), createTask()]);
     const moved = await Promise.all(
       tasks.map((task) =>
@@ -155,7 +155,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
           .post(`${taskUrl(task.id)}/move`)
           .send({
             expectedVersion: 0,
-            toStage: Stage.EDITING,
+            toStage: Stage.IN_PROGRESS,
             afterId: first.id,
             beforeId: last.id,
           })
@@ -168,7 +168,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     expect(ranks.every((rank) => first.rank < rank && rank < last.rank)).toBe(true);
   });
 
-  it('пустая доска отдаёт все шесть этапов и пустую историю', async () => {
+  it('пустая доска отдаёт все четыре этапа и пустую историю', async () => {
     expect(await readBoard()).toEqual({
       columns: STAGE_ORDER.map((stage) => ({ stage, tasks: [] })),
       overdue: [],
@@ -197,7 +197,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     expect(task).toMatchObject({
       ...TASK_BODY,
       description: 'Черновик',
-      stage: Stage.PREPRODUCTION,
+      stage: Stage.TODO,
       priority: Priority.MEDIUM,
       rank: expect.any(String),
       assignee: { id: assignee.id, name: assignee.name },
@@ -255,14 +255,14 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     const withoutDeadline = await createTask({ type: TaskType.EDITING });
     const delivered = await createTask({
       type: TaskType.EDITING,
-      stage: Stage.DELIVERY,
+      stage: Stage.DONE,
       deadline: '2000-01-01T12:00:00.000Z',
     });
     const board = await readBoard();
 
     expect(
       board.columns
-        .find((column) => column.stage === Stage.EDITING)
+        .find((column) => column.stage === Stage.TODO)
         ?.tasks.map(({ id, isOverdue }) => ({ id, isOverdue })),
     ).toEqual([
       { id: first.id, isOverdue: true },
@@ -270,7 +270,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
       { id: last.id, isOverdue: false },
       { id: withoutDeadline.id, isOverdue: false },
     ]);
-    expect(board.columns.find((column) => column.stage === Stage.DELIVERY)?.tasks).toEqual([
+    expect(board.columns.find((column) => column.stage === Stage.DONE)?.tasks).toEqual([
       expect.objectContaining({ id: delivered.id, isOverdue: false }),
     ]);
     expect(board.overdue).toEqual([middle.id, first.id]);
@@ -413,7 +413,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     for (const body of [
       { title: 'Изменение без версии' },
       { expectedVersion: -1, title: 'Отрицательная версия' },
-      { expectedVersion: task.version, stage: Stage.EDITING },
+      { expectedVersion: task.version, stage: Stage.IN_PROGRESS },
       { expectedVersion: task.version, title: null },
     ]) {
       expect((await head.agent.patch(taskUrl(task.id)).send(body).expect(400)).body.code).toBe(
@@ -435,23 +435,23 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     const member = await signUp(app, 'UndoMember');
     await addToStudio(head, studioId, member);
     await connect(head, projectId, member);
-    const task = await createTask({ stage: Stage.PREPRODUCTION });
+    const task = await createTask({ stage: Stage.TODO });
     const initialRank = task.rank;
     const moveUrl = `${taskUrl(task.id)}/move`;
 
     const m1 = await member.agent
       .post(moveUrl)
-      .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+      .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
       .expect(200);
     expect(m1.body.history).toEqual({ canUndo: true, canRedo: false });
 
     const m2 = await member.agent
       .post(moveUrl)
-      .send({ expectedVersion: 1, toStage: Stage.EDITING })
+      .send({ expectedVersion: 1, toStage: Stage.REVISIONS })
       .expect(200);
     const m3 = await member.agent
       .post(moveUrl)
-      .send({ expectedVersion: 2, toStage: Stage.SOUND })
+      .send({ expectedVersion: 2, toStage: Stage.DONE })
       .expect(200);
     const finalRank = (m3.body.task as TaskDto).rank;
 
@@ -470,17 +470,17 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
 
     const u1 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
     expect(u1.body).toMatchObject({
-      task: { id: task.id, stage: Stage.EDITING, rank: (m2.body.task as TaskDto).rank },
+      task: { id: task.id, stage: Stage.REVISIONS, rank: (m2.body.task as TaskDto).rank },
       history: { canUndo: true, canRedo: true },
     });
     const u2 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
     expect(u2.body).toMatchObject({
-      task: { id: task.id, stage: Stage.SHOOTING, rank: (m1.body.task as TaskDto).rank },
+      task: { id: task.id, stage: Stage.IN_PROGRESS, rank: (m1.body.task as TaskDto).rank },
       history: { canUndo: true, canRedo: true },
     });
     const u3 = await member.agent.post(`${boardUrl()}/undo`).expect(200);
     expect(u3.body).toMatchObject({
-      task: { id: task.id, stage: Stage.PREPRODUCTION, rank: initialRank },
+      task: { id: task.id, stage: Stage.TODO, rank: initialRank },
       history: { canUndo: false, canRedo: true },
     });
     expect((await member.agent.post(`${boardUrl()}/undo`).expect(400)).body.code).toBe(
@@ -491,7 +491,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     await member.agent.post(`${boardUrl()}/redo`).expect(200);
     const r3 = await member.agent.post(`${boardUrl()}/redo`).expect(200);
     expect(r3.body).toMatchObject({
-      task: { id: task.id, stage: Stage.SOUND, rank: finalRank },
+      task: { id: task.id, stage: Stage.DONE, rank: finalRank },
       history: { canUndo: true, canRedo: false },
     });
     expect((await member.agent.post(`${boardUrl()}/redo`).expect(400)).body.code).toBe(
@@ -509,15 +509,15 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
 
     await member.agent
       .post(`${taskUrl(first.id)}/move`)
-      .send({ expectedVersion: 0, toStage: Stage.SHOOTING })
+      .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
       .expect(200);
     await member.agent
       .post(`${taskUrl(second.id)}/move`)
-      .send({ expectedVersion: 0, toStage: Stage.EDITING })
+      .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
       .expect(200);
     await member.agent
       .post(`${taskUrl(third.id)}/move`)
-      .send({ expectedVersion: 0, toStage: Stage.COLOR })
+      .send({ expectedVersion: 0, toStage: Stage.IN_PROGRESS })
       .expect(200);
 
     // Руководитель удаляет третью задачу и редактирует вторую.
@@ -538,7 +538,7 @@ describe('Задачи и доска проекта (US3, FR-011–FR-015)', () 
     // Следующая отмена сразу возвращает первую задачу в исходный этап.
     const reverted = await member.agent.post(`${boardUrl()}/undo`).expect(200);
     expect(reverted.body).toMatchObject({
-      task: { id: first.id, stage: Stage.PREPRODUCTION },
+      task: { id: first.id, stage: Stage.TODO },
       history: { canUndo: false, canRedo: true },
     });
   });

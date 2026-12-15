@@ -216,7 +216,7 @@ describe('Календарь смен, RSVP, сводный календарь �
         .send({
           title: 'Сдать монтаж клипа',
           type: TaskType.EDITING,
-          stage: Stage.EDITING,
+          stage: Stage.IN_PROGRESS,
           assigneeId: member.id,
           deadline: '2026-12-17T18:00:00.000Z',
         })
@@ -290,7 +290,7 @@ describe('Календарь смен, RSVP, сводный календарь �
           .send({
             title: 'Дедлайн Бори',
             type: TaskType.SHOOTING,
-            stage: Stage.SHOOTING,
+            stage: Stage.IN_PROGRESS,
             assigneeId: member.id,
             deadline: '2026-12-21T15:00:00.000Z',
           })
@@ -304,7 +304,7 @@ describe('Календарь смен, RSVP, сводный календарь �
           .send({
             title: 'Дедлайн Ани',
             type: TaskType.OTHER,
-            stage: Stage.PREPRODUCTION,
+            stage: Stage.TODO,
             assigneeId: head.id,
             deadline: '2026-12-22T15:00:00.000Z',
           })

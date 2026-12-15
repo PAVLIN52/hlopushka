@@ -204,7 +204,7 @@ describe('Студии и их состав (US2, FR-006…FR-008, FR-010, FR-01
       await connect(anya, projectId, borya);
       const prisma = app.get(PrismaService);
       const task = await prisma.task.create({
-        data: { projectId, title: 'Снять интервью', type: 'SHOOTING', stage: 'PREPRODUCTION', rank: 'a0', assigneeId: borya.id, authorId: anya.id },
+        data: { projectId, title: 'Снять интервью', type: 'SHOOTING', stage: 'TODO', rank: 'a0', assigneeId: borya.id, authorId: anya.id },
       });
 
       await anya.agent.delete(membersUrl(borya.id)).expect(204);
