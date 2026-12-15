@@ -8,7 +8,7 @@
 2. **Контроль доступа** — `ProjectAccessGuard` (`@ProjectAccess(ProjectAction.MOVE_TASKS)`), проверяющий членство в проекте (или роль `HEAD` в студии) и право `MOVE_TASKS`.
 3. **HTTP-контроллер и сервис доски** — `TaskMoveController.move()` делегирует перенос в `BoardsService.moveTask()`, который создаёт `MoveTaskCommand` и запускает её через личную `CommandHistory` пользователя.
 4. **Паттерн Command** — `CommandHistory.execute()` и `MoveTaskCommand.execute()`, запоминающая исходную и целевую позицию (`stage`, `rank`) и версии задачи (`versionBefore`, `versionAfter`).
-5. **Бизнес-логика и паттерн State** — `TasksService.moveTask()` (реализует `ITaskMover`) передаёт в репозиторий валидатор `new TaskStageContext(from).transitionTo(toStage)`.
+5. **Бизнес-логика и паттерн State** — `TasksService.moveTask()` (реализует `ITaskMover`) передаёт в репозиторий валидатор `new TaskStageContext(from).transitionTo(toStage)` для 4-колоночной модели этапов: `TODO` («Сделать»), `IN_PROGRESS` («В процессе»), `DONE` («Готово») и `REVISIONS` («На правки»). Например, разрешены переходы `TODO → IN_PROGRESS`, `IN_PROGRESS → DONE`, `DONE → REVISIONS`, `REVISIONS → IN_PROGRESS`, а прямой перескок `TODO → DONE` (как и прямой откат `DONE → TODO`) запрещён.
 6. **Хранилище** — `TasksRepository.moveWithSnapshot()` внутри транзакции Prisma блокирует размещение проекта (`FOR NO KEY UPDATE`), сверяет `expectedVersion`, запускает проверку `TaskStageContext`, вычисляет новый ранг с помощью `fractional-indexing` (`generateKeyBetween`) и атомарно увеличивает `version`.
 7. **Паттерн Observer и realtime** — `BoardEventBus.notify()` параллельно уведомляет `SocketBoardObserver` (рассылка в комнату `project:{id}` через `BoardGateway`) и `AuditLogObserver` (запись JSON-события в Singleton `AppLogger`).
 
@@ -34,7 +34,7 @@ sequenceDiagram
     participant GW as BoardGateway (Socket.IO)
     actor Clients as Другие клиенты (useBoardSocket)
 
-    User->>UI: перетаскивает карточку в целевую колонку
+    User->>UI: перетаскивает карточку (например, TODO -> IN_PROGRESS или TODO -> DONE)
     UI->>UI: onMutate -> applyOptimisticMove()
     UI->>Guard: POST /api/projects/:id/tasks/:taskId/move {expectedVersion, toStage, beforeId, afterId}
 
@@ -69,16 +69,16 @@ sequenceDiagram
             UI->>UI: onError -> откат кеша + toast + invalidateQueries(board)
         else версия совпала
             Repo->>State: new TaskStageContext(from).transitionTo(toStage)
-            alt переход между этапами запрещён
-                State-->>Repo: throw ValidationException (STAGE_TRANSITION_FORBIDDEN, allowed[])
+            alt переход между этапами запрещён (например, TODO -> DONE)
+                State-->>Repo: throw ValidationException (STAGE_TRANSITION_FORBIDDEN, allowed: [IN_PROGRESS])
                 Note over Repo: откат транзакции Prisma
                 Repo-->>TS: ValidationException
                 TS-->>Cmd: ValidationException
                 Cmd-->>Hist: ValidationException (команда не пишется в историю)
                 Hist-->>Ctrl: ValidationException -> CustomExceptionFilter
-                Ctrl-->>UI: 400 {code: STAGE_TRANSITION_FORBIDDEN, value: {from, to, allowed}}
+                Ctrl-->>UI: 400 {code: STAGE_TRANSITION_FORBIDDEN, value: {from: TODO, to: DONE, allowed: [IN_PROGRESS]}}
                 UI->>UI: onError -> откат карточки + toast с допустимыми этапами
-            else переход разрешён
+            else переход разрешён (например, TODO -> IN_PROGRESS, IN_PROGRESS -> DONE/REVISIONS)
                 State-->>Repo: ok
                 Repo->>Repo: calculateRank() -> generateKeyBetween(prevRank, nextRank)
                 Repo->>Repo: writeAtVersion(stage, rank, version + 1)

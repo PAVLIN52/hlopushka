@@ -4,7 +4,7 @@ import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { Plus } from 'lucide-react';
 
-import { STAGE_LABELS, type Stage, type TaskDto } from '@hlopushka/shared';
+import { Stage, STAGE_LABELS, type TaskDto } from '@hlopushka/shared';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -22,6 +22,13 @@ export interface KanbanColumnProps {
   onCreateTask?: (stage: Stage) => void;
   onSelectTask: (task: TaskDto) => void;
 }
+
+const STAGE_ACCENT_DOT: Readonly<Record<Stage, string>> = {
+  [Stage.TODO]: 'bg-slate-400 dark:bg-slate-500',
+  [Stage.IN_PROGRESS]: 'bg-blue-500 dark:bg-blue-400',
+  [Stage.DONE]: 'bg-emerald-500 dark:bg-emerald-400',
+  [Stage.REVISIONS]: 'bg-amber-500 dark:bg-amber-400',
+};
 
 /** Колонка канбан-доски для одного этапа производства с поддержкой drop-зоны и сортировки карточек. */
 export function KanbanColumn({
@@ -44,12 +51,16 @@ export function KanbanColumn({
       data-testid={`kanban-column-${stage}`}
       aria-label={stageLabel}
       className={cn(
-        'flex w-72 shrink-0 flex-col rounded-xl border bg-muted/40 transition-colors',
+        'flex min-w-0 flex-col rounded-xl border bg-muted/40 transition-colors',
         isOver && 'bg-muted/70 ring-2 ring-primary/40',
       )}
     >
       <header className="flex items-center justify-between gap-2 border-b px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={cn('size-2 shrink-0 rounded-full', STAGE_ACCENT_DOT[stage])}
+            aria-hidden="true"
+          />
           <h2 className="truncate text-sm font-semibold text-foreground">{stageLabel}</h2>
           <Badge variant="secondary">{tasks.length}</Badge>
         </div>

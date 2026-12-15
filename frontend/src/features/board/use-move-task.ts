@@ -52,7 +52,7 @@ function recomputeOverdue(columns: BoardColumnDto[]): string[] {
 
   for (const column of columns) {
     for (const task of column.tasks) {
-      if (!task.isOverdue || task.stage === Stage.DELIVERY || !task.deadline) continue;
+      if (!task.isOverdue || task.stage === Stage.DONE || !task.deadline) continue;
       const deadlineMs = new Date(task.deadline).getTime();
       if (Number.isNaN(deadlineMs)) continue;
       overdueTasks.push({ id: task.id, deadlineMs });
@@ -76,7 +76,7 @@ function applyOptimisticMove(board: BoardDto, input: MoveTaskInput): BoardDto {
   if (!movedTask) return board;
 
   const isOverdue =
-    input.toStage === Stage.DELIVERY
+    input.toStage === Stage.DONE
       ? false
       : Boolean(movedTask.deadline && new Date(movedTask.deadline).getTime() < Date.now());
 

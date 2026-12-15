@@ -86,7 +86,7 @@ export async function openProjectBoard(page: Page, projectTitle: string): Promis
   await expect(projectLink).toBeVisible();
   await projectLink.click();
   await page.waitForURL(/\/projects\/[^/]+\/board$/);
-  await expect(page.getByTestId('kanban-column-PREPRODUCTION')).toBeVisible();
+  await expect(page.getByTestId('kanban-column-TODO')).toBeVisible();
 }
 
 /**

@@ -76,7 +76,7 @@ function computeOverdue(columns: BoardColumnDto[]): string[] {
     .flatMap((column) => column.tasks)
     .filter(
       (task): task is TaskDto & { deadline: string } =>
-        task.isOverdue && task.stage !== Stage.DELIVERY && task.deadline !== null,
+        task.isOverdue && task.stage !== Stage.DONE && task.deadline !== null,
     )
     .sort((a, b) => {
       const diff = new Date(a.deadline).getTime() - new Date(b.deadline).getTime();
@@ -149,7 +149,7 @@ export function applyBoardEvent(
       }
 
       const isOverdue =
-        payload.stage === Stage.DELIVERY
+        payload.stage === Stage.DONE
           ? false
           : Boolean(existing.deadline && new Date(existing.deadline).getTime() < Date.now());
 
