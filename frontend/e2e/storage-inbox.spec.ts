@@ -201,6 +201,11 @@ test.describe('Инкремент 003 — Google Диск, «Пачка» мат
       await expect(folderGroup).toContainText('clip01.txt');
       await expect(folderGroup).toContainText('audio01.txt');
       await expect(folderGroup).not.toContainText('.DS_Store');
+
+      // Удаляем загруженную папку целиком в 1 клик с подтверждением.
+      await folderGroup.getByTestId('attachment-folder-delete').click();
+      await page.getByTestId('confirm-delete-folder-button').click();
+      await expect(folderGroup).toHaveCount(0, { timeout: 10_000 });
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
       await context.close();

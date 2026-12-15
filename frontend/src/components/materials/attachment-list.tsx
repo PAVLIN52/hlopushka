@@ -21,6 +21,14 @@ import { StorageProvider, type AttachmentDto } from '@hlopushka/shared';
 
 import { Badge } from '@/components/ui/badge';
 import { Button, buttonVariants } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
@@ -37,6 +45,7 @@ import type { AttachmentFolderGroup, QueuedFileInput } from '@/features/material
 import {
   useCreateExternalLinkAttachment,
   useDeleteAttachment,
+  useDeleteFolderAttachments,
 } from '@/features/materials/use-attachments';
 import { useUploadQueue } from '@/features/materials/use-upload-queue';
 import { cn } from '@/lib/utils';
@@ -222,7 +231,9 @@ interface FolderGroupCardProps {
   canDelete: boolean;
   deletingId: string | null;
   isDeletePending: boolean;
+  isDeletingFolder: boolean;
   onDelete: (attachmentId: string) => void;
+  onRequestDeleteFolder: (group: AttachmentFolderGroup) => void;
 }
 
 function FolderGroupCard({
@@ -233,7 +244,9 @@ function FolderGroupCard({
   canDelete,
   deletingId,
   isDeletePending,
+  isDeletingFolder,
   onDelete,
+  onRequestDeleteFolder,
 }: FolderGroupCardProps) {
   const countLabel = `${group.items.length} ${pluralizeFiles(group.items.length)}`;
   const badgeText =
@@ -270,17 +283,40 @@ function FolderGroupCard({
           </Badge>
         </button>
 
-        {group.folderWebViewLink && (
-          <a
-            href={group.folderWebViewLink}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={buttonVariants({ variant: 'outline', size: 'xs' })}
-          >
-            <ExternalLink className="size-3" aria-hidden="true" />
-            Открыть папку
-          </a>
-        )}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {group.folderWebViewLink && (
+            <a
+              href={group.folderWebViewLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={buttonVariants({ variant: 'outline', size: 'xs' })}
+            >
+              <ExternalLink className="size-3" aria-hidden="true" />
+              Открыть папку
+            </a>
+          )}
+
+          {canDelete && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid="attachment-folder-delete"
+              aria-label={`Удалить папку ${group.folderName}`}
+              title="Удалить папку целиком"
+              onClick={() => onRequestDeleteFolder(group)}
+              disabled={isDeletingFolder}
+              className="text-muted-foreground hover:text-destructive"
+            >
+              {isDeletingFolder ? (
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 className="size-3.5" aria-hidden="true" />
+              )}
+              Удалить папку
+            </Button>
+          )}
+        </div>
       </div>
 
       {expanded && (
@@ -317,12 +353,14 @@ export function AttachmentList({
   const uploadQueue = useUploadQueue(projectId);
   const createLink = useCreateExternalLinkAttachment(projectId);
   const deleteAttachment = useDeleteAttachment(projectId);
+  const deleteFolder = useDeleteFolderAttachments(projectId);
 
   const [showLinkForm, setShowLinkForm] = useState(false);
   const [linkName, setLinkName] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [linkError, setLinkError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [folderToDelete, setFolderToDelete] = useState<AttachmentFolderGroup | null>(null);
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
 
   const onUploadingChangeRef = useRef(onUploadingChange);
@@ -407,6 +445,23 @@ export function AttachmentList({
         setDeletingId((current) => (current === attachmentId ? null : current));
       },
     });
+  };
+
+  const handleConfirmDeleteFolder = () => {
+    if (!folderToDelete) return;
+    const targetName = folderToDelete.folderName;
+    deleteFolder.mutate(
+      {
+        folderName: targetName,
+        ...(taskId ? { taskId } : {}),
+        ...(inboxItemId ? { inboxItemId } : {}),
+      },
+      {
+        onSuccess: () => {
+          setFolderToDelete(null);
+        },
+      },
+    );
   };
 
   const toggleFolder = (folderKey: string) => {
@@ -559,7 +614,11 @@ export function AttachmentList({
                 canDelete={canDelete}
                 deletingId={deletingId}
                 isDeletePending={deleteAttachment.isPending}
+                isDeletingFolder={
+                  deleteFolder.isPending && deleteFolder.variables?.folderName === group.folderName
+                }
                 onDelete={handleDelete}
+                onRequestDeleteFolder={setFolderToDelete}
               />
             );
           })}
@@ -580,6 +639,50 @@ export function AttachmentList({
           )}
         </div>
       )}
+
+      <Dialog
+        open={Boolean(folderToDelete)}
+        onOpenChange={(open) => {
+          if (!open && !deleteFolder.isPending) {
+            setFolderToDelete(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Удалить папку «{folderToDelete?.folderName}»?</DialogTitle>
+            <DialogDescription>
+              {folderToDelete
+                ? `Будут удалены все ${folderToDelete.items.length} ${pluralizeFiles(folderToDelete.items.length)} из «Хлопушки» и с Google Диска. Это действие нельзя отменить.`
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setFolderToDelete(null)}
+              disabled={deleteFolder.isPending}
+            >
+              Отмена
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              data-testid="confirm-delete-folder-button"
+              onClick={handleConfirmDeleteFolder}
+              disabled={deleteFolder.isPending}
+            >
+              {deleteFolder.isPending ? (
+                <Loader2 className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 aria-hidden="true" />
+              )}
+              {deleteFolder.isPending ? 'Удаляем…' : 'Удалить папку'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
