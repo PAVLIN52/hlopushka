@@ -1,5 +1,5 @@
 /**
- * Коды ошибок приложения (data-model.md §2.1, инкременты 001 и 002).
+ * Коды ошибок приложения (data-model.md §2.1, инкременты 001, 002 и 003).
  * Код передаётся в `CustomException.code` и в поле `code` ответа API.
  */
 export const ErrorCodes = {
@@ -26,6 +26,12 @@ export const ErrorCodes = {
   EVENT_NOT_FOUND: 'EVENT_NOT_FOUND',
   EVENT_TIME_INVALID: 'EVENT_TIME_INVALID',
   CALENDAR_TOKEN_INVALID: 'CALENDAR_TOKEN_INVALID',
+  STORAGE_NOT_CONNECTED: 'STORAGE_NOT_CONNECTED',
+  STORAGE_PROVIDER_ERROR: 'STORAGE_PROVIDER_ERROR',
+  INBOX_ITEM_NOT_FOUND: 'INBOX_ITEM_NOT_FOUND',
+  ATTACHMENT_NOT_FOUND: 'ATTACHMENT_NOT_FOUND',
+  FILE_TOO_LARGE: 'FILE_TOO_LARGE',
+  INVALID_EXTERNAL_URL: 'INVALID_EXTERNAL_URL',
   NOTHING_TO_UNDO: 'NOTHING_TO_UNDO',
   NOTHING_TO_REDO: 'NOTHING_TO_REDO',
   ITERATOR_EMPTY: 'ITERATOR_EMPTY',

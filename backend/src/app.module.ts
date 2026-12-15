@@ -4,12 +4,16 @@ import { ConfigModule } from '@/config/config.module';
 import { MailModule } from '@/infrastructure/mail/mail.module';
 import { PrismaModule } from '@/infrastructure/prisma/prisma.module';
 import { RealtimeModule } from '@/infrastructure/realtime/realtime.module';
+import { StorageInfraModule } from '@/infrastructure/storage/storage-infra.module';
 
+import { AttachmentsModule } from '@/modules/attachments/attachments.module';
 import { AuthModule } from '@/modules/auth/auth.module';
 import { BoardsModule } from '@/modules/boards/boards.module';
 import { CalendarModule } from '@/modules/calendar/calendar.module';
 import { EventsModule } from '@/modules/events/events.module';
+import { InboxModule } from '@/modules/inbox/inbox.module';
 import { ProjectsModule } from '@/modules/projects/projects.module';
+import { StorageModule } from '@/modules/storage/storage.module';
 import { StudiosModule } from '@/modules/studios/studios.module';
 import { TasksModule } from '@/modules/tasks/tasks.module';
 import { UsersModule } from '@/modules/users/users.module';
@@ -20,6 +24,7 @@ import { UsersModule } from '@/modules/users/users.module';
     ConfigModule,
     PrismaModule,
     MailModule,
+    StorageInfraModule,
     UsersModule,
     AuthModule,
     StudiosModule,
@@ -28,6 +33,9 @@ import { UsersModule } from '@/modules/users/users.module';
     BoardsModule,
     EventsModule,
     CalendarModule,
+    StorageModule,
+    InboxModule,
+    AttachmentsModule,
     RealtimeModule,
   ],
 })
