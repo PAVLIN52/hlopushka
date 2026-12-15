@@ -4,7 +4,7 @@ import { Inject, Injectable } from '@nestjs/common';
 
 import { StorageProvider } from '@hlopushka/shared';
 
-import { CustomException, ErrorCodes } from '@/core/exceptions';
+import { CustomException, ErrorCodes, ValidationException } from '@/core/exceptions';
 import {
   IStorageFolderMeta,
   IStorageFolderResolver,
@@ -15,16 +15,21 @@ import { AppLogger } from '@/core/patterns/singleton';
 import { APP_CONFIG, AppConfig, IGoogleDriveConfig } from '@/config/app.config';
 
 import {
+  IAbortResumableUploadInput,
   IEnsureProjectFolderInput,
+  IInitiateResumableUploadInput,
+  IResumableUploadInitResult,
   IStorageCredentials,
   IStorageProvider,
   IUploadedFileResult,
   IUploadFileInput,
+  IVerifyResumableUploadInput,
 } from './storage-provider.interface';
 
 const LOG_CONTEXT = 'GoogleDriveStorage';
 const DEFAULT_ROOT_FOLDER_NAME = 'Хлопушка';
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
+const RESUMABLE_CHUNK_SIZE_BYTES = 16 * 1024 * 1024;
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v2/userinfo';
@@ -57,32 +62,90 @@ interface IGoogleDriveFileItem {
   name?: string;
   webViewLink?: string;
   size?: string;
+  parents?: string[];
+  trashed?: boolean;
 }
 
 interface IGoogleDriveListResponse {
   files?: IGoogleDriveFileItem[];
 }
 
+interface IPendingFolderStep {
+  readonly name: string;
+  readonly parentId: string | null;
+  readonly getAccessToken: () => Promise<string>;
+}
+
 function escapeDriveQueryValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-function sanitizeHeaderValue(value: string): string {
+function sanitizeHeaderValue(value: string, fallback = ''): string {
   const cleaned = value.replace(/[\r\n]+/g, '').trim();
-  return cleaned.length > 0 ? cleaned : 'application/octet-stream';
+  return cleaned.length > 0 ? cleaned : fallback;
 }
 
-function buildFolderCacheKey(studioId: string, projectId: string, subfolder?: string): string {
-  const normalizedSubfolder = subfolder?.trim() ?? '';
-  return `${studioId}:${projectId}:${normalizedSubfolder}`;
+function sanitizeFolderSegment(segment: string): string {
+  let result = '';
+  for (const ch of segment) {
+    const code = ch.charCodeAt(0);
+    if (ch === '/' || ch === '\\' || code <= 0x1f || code === 0x7f) {
+      continue;
+    }
+    result += ch;
+  }
+  return result.trim();
+}
+
+function collectExtraSegments(
+  subfolder?: string,
+  subfolderSegments?: readonly string[],
+): string[] {
+  const segments: string[] = [];
+  if (subfolder) {
+    const cleaned = sanitizeFolderSegment(subfolder);
+    if (cleaned.length > 0) {
+      segments.push(cleaned);
+    }
+  }
+  if (subfolderSegments) {
+    for (const segment of subfolderSegments) {
+      const cleaned = sanitizeFolderSegment(segment);
+      if (cleaned.length > 0) {
+        segments.push(cleaned);
+      }
+    }
+  }
+  return segments;
+}
+
+function buildDriveFolderUrl(folderId: string): string {
+  return `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}`;
+}
+
+function buildDriveFileUrl(fileId: string): string {
+  return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
+}
+
+function isHttpsUrl(value: string): boolean {
+  if (!value.startsWith('https://')) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Инфраструктурный адаптер Google Drive API v3 на базе нативного `fetch`.
  *
  * - Реализует `IStorageProvider` (паттерн Adapter / Strategy, принцип V).
- * - Кэширует `folderId` иерархии `Хлопушка / <Студия> / <Проект> / <Подпапка>`
- *   через `StorageFolderCacheProxy` (паттерн Proxy).
+ * - Поуровнево кэширует и дедуплицирует `folderId` иерархии
+ *   `Хлопушка / <Студия> / <Проект> / <Подпапка> / ...` через `StorageFolderCacheProxy` (паттерн Proxy).
+ * - Поддерживает прямую чанковую загрузку через Google Drive Resumable Upload API.
  * - Освобождает внутренние ресурсы кэша в `dispose()` (принцип IV).
  * - Никогда не записывает `refresh_token`, `access_token` или `client_secret` в логи и ошибки.
  */
@@ -91,14 +154,14 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
   public readonly provider = StorageProvider.GOOGLE_DRIVE;
 
   private readonly logger = AppLogger.getInstance();
-  private readonly pendingInputs = new Map<string, IEnsureProjectFolderInput>();
+  private readonly pendingSteps = new Map<string, IPendingFolderStep>();
   private readonly folderProxy: StorageFolderCacheProxy;
 
   constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {
     const realResolver: IStorageFolderResolver = {
-      resolveFolder: (key: string) => this.resolveProjectFolderChain(key),
+      resolveFolder: (key: string) => this.resolveFolderStep(key),
       dispose: () => {
-        this.pendingInputs.clear();
+        this.pendingSteps.clear();
       },
     };
     this.folderProxy = new StorageFolderCacheProxy(realResolver);
@@ -188,19 +251,60 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
   }
 
   /**
-   * Находит или создаёт цепочку папок `Хлопушка / <studioName> / <projectTitle> / <subfolder>`,
-   * кэшируя итоговую папку в `StorageFolderCacheProxy`.
+   * Находит или создаёт цепочку папок
+   * `Хлопушка / <studioName> / <projectTitle> / <subfolder> / ...subfolderSegments`,
+   * поуровнево кэшируя и дедуплицируя каждый префикс в `StorageFolderCacheProxy`.
    */
   public async ensureProjectFolder(input: IEnsureProjectFolderInput): Promise<IStorageFolderMeta> {
-    const cacheKey = buildFolderCacheKey(input.studioId, input.projectId, input.subfolder);
-    this.pendingInputs.set(cacheKey, input);
-    try {
-      return await this.folderProxy.resolveFolder(cacheKey);
-    } finally {
-      if (this.pendingInputs.get(cacheKey) === input) {
-        this.pendingInputs.delete(cacheKey);
+    let tokenPromise: Promise<string> | null = null;
+    const getAccessToken = (): Promise<string> => {
+      if (!tokenPromise) {
+        tokenPromise = this.refreshAccessToken(input.credentials);
       }
+      return tokenPromise;
+    };
+
+    const rootName = input.credentials.rootFolderName?.trim() || DEFAULT_ROOT_FOLDER_NAME;
+    let currentFolder: IStorageFolderMeta;
+    if (input.credentials.rootFolderId) {
+      currentFolder = {
+        folderId: input.credentials.rootFolderId,
+        name: rootName,
+        webViewLink: buildDriveFolderUrl(input.credentials.rootFolderId),
+      };
+    } else {
+      currentFolder = await this.resolveFolderLevel(`${input.studioId}:__root__`, {
+        name: rootName,
+        parentId: null,
+        getAccessToken,
+      });
     }
+
+    currentFolder = await this.resolveFolderLevel(`${input.studioId}:__studio__`, {
+      name: input.studioName,
+      parentId: currentFolder.folderId,
+      getAccessToken,
+    });
+
+    currentFolder = await this.resolveFolderLevel(`${input.studioId}:${input.projectId}`, {
+      name: input.projectTitle,
+      parentId: currentFolder.folderId,
+      getAccessToken,
+    });
+
+    const extraSegments = collectExtraSegments(input.subfolder, input.subfolderSegments);
+    const encodedPrefix: string[] = [];
+    for (const segment of extraSegments) {
+      encodedPrefix.push(encodeURIComponent(segment));
+      const levelKey = `${input.studioId}:${input.projectId}:${encodedPrefix.join('/')}`;
+      currentFolder = await this.resolveFolderLevel(levelKey, {
+        name: segment,
+        parentId: currentFolder.folderId,
+        getAccessToken,
+      });
+    }
+
+    return currentFolder;
   }
 
   /** Загружает файл в папку Google Диска через multipart/related upload API. */
@@ -217,7 +321,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
         'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
         `${metadataJson}\r\n` +
         `--${boundary}\r\n` +
-        `Content-Type: ${sanitizeHeaderValue(input.mimeType)}\r\n\r\n`,
+        `Content-Type: ${sanitizeHeaderValue(input.mimeType, 'application/octet-stream')}\r\n\r\n`,
       'utf8',
     );
     const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
@@ -247,8 +351,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
 
     const parsedSize = uploaded.size !== undefined ? Number(uploaded.size) : Number.NaN;
     const sizeBytes = Number.isFinite(parsedSize) ? parsedSize : input.buffer.length;
-    const webViewLink =
-      uploaded.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(uploaded.id)}/view`;
+    const webViewLink = uploaded.webViewLink || buildDriveFileUrl(uploaded.id);
 
     return {
       provider: StorageProvider.GOOGLE_DRIVE,
@@ -256,6 +359,186 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
       webViewLink,
       sizeBytes,
     };
+  }
+
+  /**
+   * Открывает resumable-сессию Google Drive для прямой чанковой загрузки из браузера.
+   * Передаёт заголовок `Origin`, чтобы Google вернул CORS-заголовки для прямых `PUT`-запросов.
+   */
+  public async initiateResumableUpload(
+    input: IInitiateResumableUploadInput,
+  ): Promise<IResumableUploadInitResult> {
+    const accessToken = await this.refreshAccessToken(input.credentials);
+    const origin = sanitizeHeaderValue(input.clientOrigin);
+    const mimeType = sanitizeHeaderValue(input.mimeType, 'application/octet-stream');
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'X-Upload-Content-Type': mimeType,
+      'X-Upload-Content-Length': String(input.sizeBytes),
+    };
+    if (origin.length > 0) {
+      headers['Origin'] = origin;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(
+        `${GOOGLE_DRIVE_UPLOAD_ENDPOINT}?uploadType=resumable&fields=id,webViewLink,size`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            name: input.fileName,
+            parents: [input.folderId],
+          }),
+        },
+      );
+    } catch {
+      this.logger.error(
+        'Сетевая ошибка Google API при инициализации resumable-загрузки',
+        LOG_CONTEXT,
+      );
+      throw new CustomException(
+        'Сетевая ошибка при инициализации загрузки на Google Диск',
+        null,
+        ErrorCodes.STORAGE_PROVIDER_ERROR,
+      );
+    }
+
+    if (!response.ok) {
+      this.logger.error(
+        `Ошибка Google API при инициализации resumable-загрузки: HTTP ${response.status}`,
+        LOG_CONTEXT,
+      );
+      throw new CustomException(
+        `Ошибка Google Диска при инициализации загрузки: HTTP ${response.status}`,
+        { status: response.status },
+        ErrorCodes.STORAGE_PROVIDER_ERROR,
+      );
+    }
+
+    const location = response.headers.get('location')?.trim() ?? '';
+    if (!isHttpsUrl(location)) {
+      this.logger.error(
+        'Google Drive API не вернул корректный HTTPS-заголовок Location для resumable-загрузки',
+        LOG_CONTEXT,
+      );
+      throw new CustomException(
+        'Google Диск не вернул корректный URL для загрузки файла',
+        null,
+        ErrorCodes.STORAGE_PROVIDER_ERROR,
+      );
+    }
+
+    return {
+      provider: StorageProvider.GOOGLE_DRIVE,
+      uploadUrl: location,
+      directToProvider: true,
+      chunkSizeBytes: RESUMABLE_CHUNK_SIZE_BYTES,
+    };
+  }
+
+  /**
+   * Верифицирует файл, загруженный через resumable-сессию Google Drive:
+   * проверяет существование, отсутствие в корзине и принадлежность целевой папке проекта.
+   */
+  public async verifyResumableUpload(
+    input: IVerifyResumableUploadInput,
+  ): Promise<IUploadedFileResult> {
+    const providerFileId = input.providerFileId?.trim() ?? '';
+    if (providerFileId.length === 0) {
+      throw new ValidationException(
+        'Не указан идентификатор загруженного файла',
+        input.providerFileId ?? null,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    const accessToken = await this.refreshAccessToken(input.credentials);
+    const file = await this.fetchJson<IGoogleDriveFileItem>(
+      `${GOOGLE_DRIVE_FILES_ENDPOINT}/${encodeURIComponent(providerFileId)}?fields=id,name,size,webViewLink,parents,trashed`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+      'верификация загруженного файла на Google Диске',
+    );
+
+    if (
+      !file.id ||
+      file.trashed === true ||
+      !Array.isArray(file.parents) ||
+      !file.parents.includes(input.expectedFolderId)
+    ) {
+      throw new ValidationException(
+        'Загруженный файл не принадлежит целевой папке проекта',
+        null,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    const parsedSize = file.size !== undefined ? Number(file.size) : Number.NaN;
+    const sizeBytes = Number.isFinite(parsedSize) ? parsedSize : input.expectedSizeBytes;
+    const webViewLink = file.webViewLink || buildDriveFileUrl(file.id);
+
+    return {
+      provider: StorageProvider.GOOGLE_DRIVE,
+      providerFileId: file.id,
+      webViewLink,
+      sizeBytes,
+    };
+  }
+
+  /**
+   * Идемпотентно отменяет незавершённую resumable-сессию Google Drive (`DELETE` на `uploadUrl`).
+   * Ответы `404`, `410`, `499` и сетевые сбои игнорируются без выброса исключения.
+   */
+  public async abortResumableUpload(input: IAbortResumableUploadInput): Promise<void> {
+    const uploadUrl = input.uploadUrl?.trim() ?? '';
+    if (!isHttpsUrl(uploadUrl)) {
+      return;
+    }
+
+    let accessToken: string;
+    try {
+      accessToken = await this.refreshAccessToken(input.credentials);
+    } catch {
+      this.logger.warn(
+        'Не удалось обновить access_token при отмене resumable-сессии Google Диска',
+        LOG_CONTEXT,
+      );
+      return;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(uploadUrl, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    } catch {
+      this.logger.warn(
+        'Сетевая ошибка при отмене resumable-сессии Google Диска (игнорируется)',
+        LOG_CONTEXT,
+      );
+      return;
+    }
+
+    if (
+      response.ok ||
+      response.status === 404 ||
+      response.status === 410 ||
+      response.status === 499
+    ) {
+      return;
+    }
+
+    this.logger.warn(
+      `Неожиданный ответ Google Drive API при отмене resumable-сессии (HTTP ${response.status})`,
+      LOG_CONTEXT,
+    );
   }
 
   /** Удаляет файл с Google Диска; ответ `404` игнорируется идемпотентно. */
@@ -303,9 +586,28 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
     this.folderProxy.dispose();
   }
 
-  private async resolveProjectFolderChain(cacheKey: string): Promise<IStorageFolderMeta> {
-    const input = this.pendingInputs.get(cacheKey);
-    if (!input) {
+  private async resolveFolderLevel(
+    levelKey: string,
+    step: IPendingFolderStep,
+  ): Promise<IStorageFolderMeta> {
+    const previous = this.pendingSteps.get(levelKey);
+    this.pendingSteps.set(levelKey, step);
+    let promise: Promise<IStorageFolderMeta>;
+    try {
+      promise = this.folderProxy.resolveFolder(levelKey);
+    } finally {
+      if (previous !== undefined) {
+        this.pendingSteps.set(levelKey, previous);
+      } else {
+        this.pendingSteps.delete(levelKey);
+      }
+    }
+    return await promise;
+  }
+
+  private async resolveFolderStep(levelKey: string): Promise<IStorageFolderMeta> {
+    const step = this.pendingSteps.get(levelKey);
+    if (!step) {
       throw new CustomException(
         'Не переданы параметры для создания папки проекта',
         null,
@@ -313,39 +615,8 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
       );
     }
 
-    const accessToken = await this.refreshAccessToken(input.credentials);
-    let currentFolder: IStorageFolderMeta;
-
-    if (input.credentials.rootFolderId) {
-      currentFolder = {
-        folderId: input.credentials.rootFolderId,
-        name: input.credentials.rootFolderName?.trim() || DEFAULT_ROOT_FOLDER_NAME,
-      };
-    } else {
-      currentFolder = await this.findOrCreateFolder(
-        accessToken,
-        input.credentials.rootFolderName?.trim() || DEFAULT_ROOT_FOLDER_NAME,
-        null,
-      );
-    }
-
-    currentFolder = await this.findOrCreateFolder(
-      accessToken,
-      input.studioName,
-      currentFolder.folderId,
-    );
-    currentFolder = await this.findOrCreateFolder(
-      accessToken,
-      input.projectTitle,
-      currentFolder.folderId,
-    );
-
-    const subfolder = input.subfolder?.trim();
-    if (subfolder) {
-      currentFolder = await this.findOrCreateFolder(accessToken, subfolder, currentFolder.folderId);
-    }
-
-    return currentFolder;
+    const accessToken = await step.getAccessToken();
+    return this.findOrCreateFolder(accessToken, step.name, step.parentId);
   }
 
   private async findOrCreateFolder(
@@ -383,7 +654,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
       return {
         folderId: existing.id,
         name: existing.name ?? name,
-        ...(existing.webViewLink ? { webViewLink: existing.webViewLink } : {}),
+        webViewLink: existing.webViewLink || buildDriveFolderUrl(existing.id),
       };
     }
 
@@ -415,7 +686,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
     return {
       folderId: created.id,
       name: created.name ?? name,
-      ...(created.webViewLink ? { webViewLink: created.webViewLink } : {}),
+      webViewLink: created.webViewLink || buildDriveFolderUrl(created.id),
     };
   }
 

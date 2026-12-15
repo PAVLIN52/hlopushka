@@ -1,3 +1,8 @@
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+
 import { Test } from '@nestjs/testing';
 
 import { StorageProvider } from '@hlopushka/shared';
@@ -232,6 +237,208 @@ describe('LocalDevStorageProvider', () => {
     await expect(provider.readDevFile(uploaded.providerFileId)).rejects.toThrow(NotFoundException);
     await expect(provider.readDevFile('../etc/passwd')).rejects.toThrow(NotFoundException);
   });
+
+  it('поддерживает вложенные subfolderSegments с детерминированным folderId и кэшированием', async () => {
+    const folder = await provider.ensureProjectFolder({
+      studioId: 'studio-1',
+      studioName: 'Киноцех',
+      projectId: 'proj-1',
+      projectTitle: 'Короткий метр',
+      subfolder: 'Материалы',
+      subfolderSegments: [' День 1 ', 'Камера/A', '   '],
+      credentials: devCredentials,
+    });
+
+    expect(folder.folderId).toBe('dev-folder:studio-1:proj-1:Материалы/День 1/КамераA');
+    expect(folder.name).toBe('Хлопушка / Киноцех / Короткий метр / Материалы / День 1 / КамераA');
+  });
+
+  it('выполняет одноразовую resumable-загрузку через Readable-поток без Content-Range', async () => {
+    const payload = Buffer.from('Полный видеофайл целиком одним потоком', 'utf8');
+    const folderId = 'dev-folder:studio-1:proj-1:Материалы';
+
+    const session = await provider.initiateResumableUpload({
+      folderId,
+      fileName: 'take-01.mov',
+      mimeType: 'video/quicktime',
+      sizeBytes: payload.length,
+      clientOrigin: 'http://localhost:3000',
+      credentials: devCredentials,
+    });
+
+    expect(session.provider).toBe(StorageProvider.LOCAL_DEV);
+    expect(session.directToProvider).toBe(false);
+    expect(session.chunkSizeBytes).toBe(16 * 1024 * 1024);
+    expect(session.providerSessionId).toBeDefined();
+    expect(session.uploadUrl).toBe(
+      `${config.publicApiUrl}/storage/dev-upload/${session.providerSessionId}`,
+    );
+
+    const stream = Readable.from([payload.subarray(0, 12), payload.subarray(12)]);
+    const chunkResult = await provider.writeResumableChunk(session.providerSessionId!, stream);
+    expect(chunkResult.completed).toBe(true);
+    expect(chunkResult.receivedBytes).toBe(payload.length);
+    expect(chunkResult.totalBytes).toBe(payload.length);
+    expect(chunkResult.providerFileId).toBeDefined();
+
+    const verified = await provider.verifyResumableUpload({
+      expectedFolderId: folderId,
+      expectedSizeBytes: payload.length,
+      fileName: 'take-01.mov',
+      mimeType: 'video/quicktime',
+      providerSessionId: session.providerSessionId,
+      credentials: devCredentials,
+    });
+    createdFiles.push(verified.providerFileId);
+
+    expect(verified.provider).toBe(StorageProvider.LOCAL_DEV);
+    expect(verified.providerFileId).toBe(chunkResult.providerFileId);
+    expect(verified.sizeBytes).toBe(payload.length);
+    expect(verified.webViewLink).toBe(
+      `${config.publicApiUrl}/storage/dev-files/${verified.providerFileId}`,
+    );
+
+    const stored = await provider.readDevFile(verified.providerFileId);
+    expect(stored.fileName).toBe('take-01.mov');
+    expect(stored.mimeType).toBe('video/quicktime');
+    expect(stored.buffer.equals(payload)).toBe(true);
+  });
+
+  it('собирает многочанковую resumable-загрузку по Content-Range и валидирует границы', async () => {
+    const part1 = Buffer.from('01234', 'utf8');
+    const part2 = Buffer.from('56789', 'utf8');
+    const full = Buffer.concat([part1, part2]);
+    const folderId = 'dev-folder:studio-1:proj-1:Материалы';
+
+    const session = await provider.initiateResumableUpload({
+      folderId,
+      fileName: 'chunked.bin',
+      mimeType: 'application/octet-stream',
+      sizeBytes: full.length,
+      clientOrigin: 'http://localhost:3000',
+      credentials: devCredentials,
+    });
+
+    const firstChunk = await provider.writeResumableChunk(
+      session.providerSessionId!,
+      part1,
+      'bytes 0-4/10',
+    );
+    expect(firstChunk).toEqual({
+      completed: false,
+      receivedBytes: 5,
+      totalBytes: 10,
+    });
+
+    await expect(
+      provider.verifyResumableUpload({
+        expectedFolderId: folderId,
+        expectedSizeBytes: full.length,
+        fileName: 'chunked.bin',
+        mimeType: 'application/octet-stream',
+        providerSessionId: session.providerSessionId,
+        credentials: devCredentials,
+      }),
+    ).rejects.toThrow(ValidationException);
+
+    await expect(
+      provider.writeResumableChunk(session.providerSessionId!, part2, 'bytes 5-9/999'),
+    ).rejects.toThrow(ValidationException);
+
+    const secondChunk = await provider.writeResumableChunk(
+      session.providerSessionId!,
+      Readable.from([part2]),
+      'bytes 5-9/10',
+    );
+    expect(secondChunk.completed).toBe(true);
+    expect(secondChunk.receivedBytes).toBe(10);
+    expect(secondChunk.totalBytes).toBe(10);
+    expect(secondChunk.providerFileId).toBeDefined();
+
+    await expect(
+      provider.verifyResumableUpload({
+        expectedFolderId: 'dev-folder:other-folder',
+        expectedSizeBytes: full.length,
+        fileName: 'chunked.bin',
+        mimeType: 'application/octet-stream',
+        providerSessionId: session.providerSessionId,
+        credentials: devCredentials,
+      }),
+    ).rejects.toThrow(ValidationException);
+
+    const verified = await provider.verifyResumableUpload({
+      expectedFolderId: folderId,
+      expectedSizeBytes: full.length,
+      fileName: 'chunked.bin',
+      mimeType: 'application/octet-stream',
+      providerSessionId: session.providerSessionId,
+      credentials: devCredentials,
+    });
+    createdFiles.push(verified.providerFileId);
+
+    const stored = await provider.readDevFile(verified.providerFileId);
+    expect(stored.buffer.equals(full)).toBe(true);
+  });
+
+  it('удаляет временный файл и сессию при abortResumableUpload', async () => {
+    const session = await provider.initiateResumableUpload({
+      folderId: 'dev-folder:studio-1:proj-1:Материалы',
+      fileName: 'aborted.mov',
+      mimeType: 'video/quicktime',
+      sizeBytes: 100,
+      clientOrigin: 'http://localhost:3000',
+      credentials: devCredentials,
+    });
+
+    const tempPath = path.join(
+      os.tmpdir(),
+      'hlopushka-dev-storage',
+      `partial-${session.providerSessionId}.tmp`,
+    );
+    expect(existsSync(tempPath)).toBe(true);
+
+    await provider.abortResumableUpload({
+      uploadUrl: session.uploadUrl,
+      providerSessionId: session.providerSessionId,
+      credentials: devCredentials,
+    });
+
+    expect(existsSync(tempPath)).toBe(false);
+    await expect(
+      provider.writeResumableChunk(session.providerSessionId!, Buffer.from('abc')),
+    ).rejects.toThrow(NotFoundException);
+
+    // Повторная отмена идемпотентна.
+    await expect(
+      provider.abortResumableUpload({
+        uploadUrl: session.uploadUrl,
+        providerSessionId: session.providerSessionId,
+        credentials: devCredentials,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('очищает незавершённые временные файлы resumable-сессий при dispose()', async () => {
+    const session = await provider.initiateResumableUpload({
+      folderId: 'dev-folder:studio-1:proj-1:Материалы',
+      fileName: 'pending-dispose.mov',
+      mimeType: 'video/quicktime',
+      sizeBytes: 256,
+      clientOrigin: 'http://localhost:3000',
+      credentials: devCredentials,
+    });
+
+    const tempPath = path.join(
+      os.tmpdir(),
+      'hlopushka-dev-storage',
+      `partial-${session.providerSessionId}.tmp`,
+    );
+    expect(existsSync(tempPath)).toBe(true);
+
+    provider.dispose();
+
+    expect(existsSync(tempPath)).toBe(false);
+  });
 });
 
 describe('GoogleDriveStorageProvider', () => {
@@ -449,6 +656,283 @@ describe('GoogleDriveStorageProvider', () => {
     const combinedLogs = logs.map((entry) => entry.line).join('\n');
     expect(combinedLogs).not.toContain(credentials.refreshToken!);
     expect(combinedLogs).not.toContain(GOOGLE_ENV.GOOGLE_CLIENT_SECRET!);
+
+    provider.dispose();
+  });
+
+  it('дедуплицирует создание общих родительских папок при параллельном разрешении subfolderSegments', async () => {
+    let nextId = 1;
+    const createdByName = new Map<string, number>();
+    const folderIdsByKey = new Map<string, string>();
+
+    fetchSpy.mockImplementation(async (inputUrl: string | URL, init?: RequestInit) => {
+      const url = typeof inputUrl === 'string' ? inputUrl : inputUrl.toString();
+      if (url.startsWith('https://oauth2.googleapis.com/token')) {
+        return jsonResponse({ access_token: 'access-concurrent' });
+      }
+
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.startsWith('https://www.googleapis.com/drive/v3/files?')) {
+        const q = new URL(url).searchParams.get('q') ?? '';
+        const nameMatch = /name = '([^']+)'/.exec(q);
+        const parentMatch = /'([^']+)' in parents/.exec(q);
+        const key = `${parentMatch?.[1] ?? 'root'}/${nameMatch?.[1] ?? ''}`;
+        const existingId = folderIdsByKey.get(key);
+        if (existingId) {
+          return jsonResponse({ files: [{ id: existingId, name: nameMatch?.[1] }] });
+        }
+        return jsonResponse({ files: [] });
+      }
+
+      if (method === 'POST' && url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        // Небольшая задержка усиливает перекрытие параллельных вызовов.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          name: string;
+          parents?: string[];
+        };
+        const parentId = body.parents?.[0] ?? 'root';
+        const folderId = `dir-${nextId++}`;
+        folderIdsByKey.set(`${parentId}/${body.name}`, folderId);
+        createdByName.set(body.name, (createdByName.get(body.name) ?? 0) + 1);
+        return jsonResponse({ id: folderId, name: body.name });
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    const provider = new GoogleDriveStorageProvider(loadConfig(GOOGLE_ENV));
+
+    const [cameraFolder, soundFolder] = await Promise.all([
+      provider.ensureProjectFolder({
+        studioId: 'studio-1',
+        studioName: 'Киноцех',
+        projectId: 'project-1',
+        projectTitle: 'Клип',
+        subfolder: 'Материалы',
+        subfolderSegments: [' День 1 ', 'Камера A'],
+        credentials,
+      }),
+      provider.ensureProjectFolder({
+        studioId: 'studio-1',
+        studioName: 'Киноцех',
+        projectId: 'project-1',
+        projectTitle: 'Клип',
+        subfolder: 'Материалы',
+        subfolderSegments: ['День 1', 'Звук'],
+        credentials,
+      }),
+    ]);
+
+    expect(createdByName.get('Киноцех')).toBe(1);
+    expect(createdByName.get('Клип')).toBe(1);
+    expect(createdByName.get('Материалы')).toBe(1);
+    expect(createdByName.get('День 1')).toBe(1);
+    expect(createdByName.get('Камера A')).toBe(1);
+    expect(createdByName.get('Звук')).toBe(1);
+
+    expect(cameraFolder.name).toBe('Камера A');
+    expect(cameraFolder.webViewLink).toBe(
+      `https://drive.google.com/drive/folders/${encodeURIComponent(cameraFolder.folderId)}`,
+    );
+    expect(soundFolder.name).toBe('Звук');
+    expect(soundFolder.webViewLink).toBe(
+      `https://drive.google.com/drive/folders/${encodeURIComponent(soundFolder.folderId)}`,
+    );
+
+    provider.dispose();
+  });
+
+  it('инициализирует resumable-сессию Google Drive с Origin и X-Upload-* заголовками', async () => {
+    const resumableLocation =
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=session-xyz';
+
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-resumable' }))
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 200,
+          headers: { Location: resumableLocation },
+        }),
+      );
+
+    const provider = new GoogleDriveStorageProvider(loadConfig(GOOGLE_ENV));
+    const result = await provider.initiateResumableUpload({
+      folderId: 'materials-dir',
+      fileName: 'raw-4k.mov',
+      mimeType: 'video/quicktime',
+      sizeBytes: 1024 * 1024 * 500,
+      clientOrigin: 'https://studio.hlopushka.local',
+      credentials,
+    });
+
+    expect(result).toEqual({
+      provider: StorageProvider.GOOGLE_DRIVE,
+      uploadUrl: resumableLocation,
+      directToProvider: true,
+      chunkSizeBytes: 16 * 1024 * 1024,
+    });
+
+    const [initUrl, initOptions] = fetchSpy.mock.calls[1] as [string, RequestInit];
+    expect(initUrl).toBe(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink,size',
+    );
+    expect(initOptions.method).toBe('POST');
+    const reqHeaders = initOptions.headers as Record<string, string>;
+    expect(reqHeaders['Authorization']).toBe('Bearer access-resumable');
+    expect(reqHeaders['Origin']).toBe('https://studio.hlopushka.local');
+    expect(reqHeaders['Content-Type']).toBe('application/json; charset=UTF-8');
+    expect(reqHeaders['X-Upload-Content-Type']).toBe('video/quicktime');
+    expect(reqHeaders['X-Upload-Content-Length']).toBe(String(1024 * 1024 * 500));
+    expect(JSON.parse(String(initOptions.body))).toEqual({
+      name: 'raw-4k.mov',
+      parents: ['materials-dir'],
+    });
+
+    // Отсутствующий или небезопасный Location отклоняется с STORAGE_PROVIDER_ERROR.
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-resumable-2' }))
+      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+    await expect(
+      provider.initiateResumableUpload({
+        folderId: 'materials-dir',
+        fileName: 'raw-4k.mov',
+        mimeType: 'video/quicktime',
+        sizeBytes: 1024,
+        clientOrigin: 'https://studio.hlopushka.local',
+        credentials,
+      }),
+    ).rejects.toThrow(CustomException);
+
+    provider.dispose();
+  });
+
+  it('верифицирует resumable-файл Google Drive и отклоняет чужую папку или файл в корзине', async () => {
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-verify-1' }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 'drive-file-900',
+          name: 'take-2.mp4',
+          size: '2048',
+          parents: ['materials-dir'],
+          trashed: false,
+        }),
+      );
+
+    const provider = new GoogleDriveStorageProvider(loadConfig(GOOGLE_ENV));
+    const verified = await provider.verifyResumableUpload({
+      expectedFolderId: 'materials-dir',
+      expectedSizeBytes: 2048,
+      fileName: 'take-2.mp4',
+      mimeType: 'video/mp4',
+      providerFileId: 'drive-file-900',
+      credentials,
+    });
+
+    expect(verified).toEqual({
+      provider: StorageProvider.GOOGLE_DRIVE,
+      providerFileId: 'drive-file-900',
+      webViewLink: 'https://drive.google.com/file/d/drive-file-900/view',
+      sizeBytes: 2048,
+    });
+
+    const [verifyUrl] = fetchSpy.mock.calls[1] as [string, RequestInit];
+    expect(verifyUrl).toBe(
+      'https://www.googleapis.com/drive/v3/files/drive-file-900?fields=id,name,size,webViewLink,parents,trashed',
+    );
+
+    // Несовпадение родительской папки → ValidationException.
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-verify-2' }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 'drive-file-901',
+          parents: ['other-folder'],
+          trashed: false,
+        }),
+      );
+
+    await expect(
+      provider.verifyResumableUpload({
+        expectedFolderId: 'materials-dir',
+        expectedSizeBytes: 100,
+        fileName: 'alien.mp4',
+        mimeType: 'video/mp4',
+        providerFileId: 'drive-file-901',
+        credentials,
+      }),
+    ).rejects.toThrow(ValidationException);
+
+    // Файл в корзине → ValidationException.
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-verify-3' }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 'drive-file-902',
+          parents: ['materials-dir'],
+          trashed: true,
+        }),
+      );
+
+    await expect(
+      provider.verifyResumableUpload({
+        expectedFolderId: 'materials-dir',
+        expectedSizeBytes: 100,
+        fileName: 'trashed.mp4',
+        mimeType: 'video/mp4',
+        providerFileId: 'drive-file-902',
+        credentials,
+      }),
+    ).rejects.toThrow(ValidationException);
+
+    // Пустой providerFileId → ValidationException без сетевых запросов.
+    await expect(
+      provider.verifyResumableUpload({
+        expectedFolderId: 'materials-dir',
+        expectedSizeBytes: 100,
+        fileName: 'missing.mp4',
+        mimeType: 'video/mp4',
+        providerFileId: '   ',
+        credentials,
+      }),
+    ).rejects.toThrow(ValidationException);
+
+    provider.dispose();
+  });
+
+  it('отменяет resumable-сессию Google Drive через DELETE и игнорирует 404/410', async () => {
+    const uploadUrl =
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abort-1';
+
+    fetchSpy
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-abort-1' }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(jsonResponse({ access_token: 'access-abort-2' }))
+      .mockResolvedValueOnce(new Response(null, { status: 410 }));
+
+    const provider = new GoogleDriveStorageProvider(loadConfig(GOOGLE_ENV));
+
+    await expect(
+      provider.abortResumableUpload({ uploadUrl, credentials }),
+    ).resolves.toBeUndefined();
+    await expect(
+      provider.abortResumableUpload({ uploadUrl, credentials }),
+    ).resolves.toBeUndefined();
+
+    const [abortUrl, abortInit] = fetchSpy.mock.calls[1] as [string, RequestInit];
+    expect(abortUrl).toBe(uploadUrl);
+    expect(abortInit.method).toBe('DELETE');
+    expect((abortInit.headers as Record<string, string>)['Authorization']).toBe(
+      'Bearer access-abort-1',
+    );
+
+    // Невалидный URL игнорируется без обращения к сети.
+    await expect(
+      provider.abortResumableUpload({ uploadUrl: 'http://insecure.local/upload', credentials }),
+    ).resolves.toBeUndefined();
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
 
     provider.dispose();
   });
