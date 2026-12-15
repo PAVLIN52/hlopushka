@@ -59,7 +59,7 @@ classDiagram
 
 Обобщённый интерфейс `IRepository<T, TCreate, TUpdate>` реализуют все репозитории модулей: `UsersRepository`, `AuthRepository`, `StudiosRepository`, `ProjectsRepository` и `TasksRepository`.
 
-Коллекции `LinkedList<T>` (двусвязный список на узлах `ListNode<T>`) и `PriorityQueue<T>` (бинарная куча) реализуют **Принцип II** (дженерики). Все итераторы реализуют `IIterator<T>` (**Принцип VI**) и используют единую проверку границ `assertCanAdvance`, выбрасывая `CustomException` с кодами `ITERATOR_EMPTY` и `ITERATOR_EXHAUSTED`.
+Коллекции `LinkedList<T>` (двусвязный список на узлах `ListNode<T>`) и `PriorityQueue<T>` (бинарная куча) реализуют **Принцип II** (дженерики). Все итераторы реализуют `IIterator<T>` (**Принцип VI**) и используют единую проверку границ `assertCanAdvance`, выбрасывая `CustomException` с кодами `ITERATOR_EMPTY` и `ITERATOR_EXHAUSTED`. `StageIterator` обходит 4 этапа производства (`TODO`, `IN_PROGRESS`, `DONE`, `REVISIONS`) вперёд или назад, а `DeadlineIterator` отбирает незавершённые просроченные задачи через `isTaskOverdue()` (`stage !== Stage.DONE` и `deadline < now`) и выдаёт их от самого раннего дедлайна с помощью `PriorityQueue`.
 
 ```mermaid
 classDiagram
@@ -156,7 +156,7 @@ classDiagram
     IIterator~T~ <|.. StageIterator
     IIterator~T~ <|.. DeadlineIterator
     DeadlineIterator *-- PriorityQueue~T~ : сортирует по дедлайну
-    DeadlineIterator ..> ITaskLike : фильтрует просроченные
+    DeadlineIterator ..> ITaskLike : фильтрует просроченные (stage != DONE)
 ```
 
 ---
@@ -334,22 +334,29 @@ classDiagram
     OtherTaskCreator ..> Task : OtherTask
 ```
 
-Этапы по умолчанию для конкретных создателей (если этап не указан явно при создании карточки):
+Этапы по умолчанию для конкретных создателей (если этап не указан явно при создании карточки — все создатели возвращают `Stage.TODO` «Сделать»):
 
 | Создатель | Подкласс задачи | `defaultStage()` |
 |---|---|---|
-| `ShootingTaskCreator` | `ShootingTask` | `PREPRODUCTION` |
-| `EditingTaskCreator` | `EditingTask` | `EDITING` |
-| `ColorTaskCreator` | `ColorTask` | `COLOR` |
-| `SoundTaskCreator` | `SoundTask` | `SOUND` |
-| `GraphicsTaskCreator` | `GraphicsTask` | `PREPRODUCTION` |
-| `OtherTaskCreator` | `OtherTask` | `PREPRODUCTION` |
+| `ShootingTaskCreator` | `ShootingTask` | `Stage.TODO` |
+| `EditingTaskCreator` | `EditingTask` | `Stage.TODO` |
+| `ColorTaskCreator` | `ColorTask` | `Stage.TODO` |
+| `SoundTaskCreator` | `SoundTask` | `Stage.TODO` |
+| `GraphicsTaskCreator` | `GraphicsTask` | `Stage.TODO` |
+| `OtherTaskCreator` | `OtherTask` | `Stage.TODO` |
 
 ---
 
 ### 3.3 State (`StageState`, `TaskStageContext`)
 
-Паттерн State инкапсулирует правила переходов между 6 этапами производства (`PREPRODUCTION`, `SHOOTING`, `EDITING`, `COLOR`, `SOUND`, `DELIVERY`). Базовый класс `StageState` вычисляет доступные переходы с помощью `StageIterator` в обоих направлениях (`backward` и `forward`). Переход на этап сдачи `DELIVERY` по умолчанию запрещён (`canAdvanceToDelivery() => false`) и переопределён как `true` только в `ColorState` и `SoundState`. При нарушении правил `TaskStageContext.transitionTo()` выбрасывает `ValidationException` с кодом `STAGE_TRANSITION_FORBIDDEN` и списком допустимых этапов `allowed`.
+Паттерн State инкапсулирует правила переходов между 4 этапами канбан-доски: `TODO` («Сделать»), `IN_PROGRESS` («В процессе»), `DONE` («Готово») и `REVISIONS` («На правки»). Базовый абстрактный класс `StageState` вычисляет доступные переходы в `allowedTransitions()` с помощью `StageIterator` в обоих направлениях (`backward` и `forward`), фильтруя целевые колонки через абстрактный метод `canMoveTo(target: Stage)`, который реализует каждое конкретное состояние. Метод `canTransitionTo(target: Stage)` дополнительно допускает перестановку карточки внутри её текущей колонки (`target === this.stage`). При нарушении правил `TaskStageContext.transitionTo(to: Stage)` выбрасывает `ValidationException` с кодом `STAGE_TRANSITION_FORBIDDEN` и контекстом `{ from, to, allowed }`.
+
+| Класс состояния | Этап (`stage`) | Допустимые переходы (`canMoveTo`) |
+|---|---|---|
+| `TodoState` | `TODO` («Сделать») | только `IN_PROGRESS` |
+| `InProgressState` | `IN_PROGRESS` («В процессе») | `TODO`, `DONE`, `REVISIONS` |
+| `DoneState` | `DONE` («Готово») | `IN_PROGRESS`, `REVISIONS` |
+| `RevisionsState` | `REVISIONS` («На правки») | `TODO`, `IN_PROGRESS`, `DONE` |
 
 ```mermaid
 classDiagram
@@ -358,33 +365,27 @@ classDiagram
         +Stage stage
         +allowedTransitions() Stage[]
         +canTransitionTo(target: Stage) boolean
-        #canAdvanceToDelivery() boolean
+        #canMoveTo(target: Stage)* boolean
     }
 
-    class PreproductionState {
+    class TodoState {
         +Stage stage
+        #canMoveTo(target: Stage) boolean
     }
 
-    class ShootingState {
+    class InProgressState {
         +Stage stage
+        #canMoveTo(target: Stage) boolean
     }
 
-    class EditingState {
+    class DoneState {
         +Stage stage
+        #canMoveTo(target: Stage) boolean
     }
 
-    class ColorState {
+    class RevisionsState {
         +Stage stage
-        #canAdvanceToDelivery() boolean
-    }
-
-    class SoundState {
-        +Stage stage
-        #canAdvanceToDelivery() boolean
-    }
-
-    class DeliveryState {
-        +Stage stage
+        #canMoveTo(target: Stage) boolean
     }
 
     class TaskStageContext {
@@ -400,12 +401,10 @@ classDiagram
         +reset() void
     }
 
-    StageState <|-- PreproductionState
-    StageState <|-- ShootingState
-    StageState <|-- EditingState
-    StageState <|-- ColorState
-    StageState <|-- SoundState
-    StageState <|-- DeliveryState
+    StageState <|-- TodoState
+    StageState <|-- InProgressState
+    StageState <|-- DoneState
+    StageState <|-- RevisionsState
     TaskStageContext o-- StageState : текущее состояние
     StageState ..> StageIterator : обходит этапы
 ```
@@ -483,4 +482,69 @@ classDiagram
     ITaskMover <|.. TasksService
     CommandHistory~T~ *-- LinkedList~T~ : хранит журнал
     CommandHistory~T~ o-- ICommand~T~ : выполняет и отменяет
+```
+
+---
+
+## 7. Итератор хронологии и паттерн Strategy для экспорта календаря (`backend/src/core/iterators/calendar-event.iterator.ts`, `backend/src/core/patterns/strategy`)
+
+В инкременте `002-calendar-shifts` доменное ядро расширено двумя компонентами (без зависимостей от NestJS, Prisma и почтовых библиотек):
+
+- **`CalendarEventIterator<T extends IChronologicalItem>`** (`IIterator<T>`, паттерн **Iterator**) упорядочивает смены и дедлайны по `startAt` (с детерминированными tie-breaker'ами `endAt` и `id`) и проверяет границы через `assertCanAdvance`.
+- **`ICalendarExportStrategy`** (паттерн **Strategy**) инкапсулирует сериализацию в RFC 5545 `.ics`:
+  - `IcsFeedExportStrategy` формирует `METHOD:PUBLISH` для персональной `webcal://`-подписки, используя `CalendarEventIterator`.
+  - `IcsInviteExportStrategy` формирует одиночные приглашения `METHOD:REQUEST` и отмены `METHOD:CANCEL` с полями `ORGANIZER`, `ATTENDEE` и `SEQUENCE`.
+  - `CalendarExporter` — контекст, позволяющий переключать стратегию во время выполнения.
+
+```mermaid
+classDiagram
+    class IIterator~T~ {
+        <<interface>>
+        +hasNext() boolean
+        +next() T
+        +reset() void
+    }
+
+    class IChronologicalItem {
+        <<interface>>
+        +string id
+        +Date startAt
+        +Date endAt
+    }
+
+    class CalendarEventIterator~T~ {
+        -T[] items
+        -number index
+        +CalendarEventIterator(items: Iterable~T~)
+        +hasNext() boolean
+        +next() T
+        +reset() void
+    }
+
+    class ICalendarExportStrategy {
+        <<interface>>
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class IcsFeedExportStrategy {
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class IcsInviteExportStrategy {
+        +export(payload: ICalendarExportPayload) string
+    }
+
+    class CalendarExporter {
+        -ICalendarExportStrategy strategy
+        +CalendarExporter(strategy: ICalendarExportStrategy)
+        +setStrategy(strategy: ICalendarExportStrategy) void
+        +build(payload: ICalendarExportPayload) string
+    }
+
+    IIterator~T~ <|.. CalendarEventIterator~T~
+    CalendarEventIterator~T~ ..> IChronologicalItem
+    ICalendarExportStrategy <|.. IcsFeedExportStrategy
+    ICalendarExportStrategy <|.. IcsInviteExportStrategy
+    IcsFeedExportStrategy ..> CalendarEventIterator : сортирует события
+    CalendarExporter o--> ICalendarExportStrategy : делегирует экспорт
 ```

@@ -5,12 +5,10 @@ import { ErrorCodes, ValidationException } from '@/core/exceptions';
 import { TaskStageContext } from './task-stage.context';
 
 const matrix: Record<Stage, readonly boolean[]> = {
-  PREPRODUCTION: [true, true, true, true, true, false],
-  SHOOTING: [true, true, true, true, true, false],
-  EDITING: [true, true, true, true, true, false],
-  COLOR: [true, true, true, true, true, true],
-  SOUND: [true, true, true, true, true, true],
-  DELIVERY: [true, true, true, true, true, true],
+  TODO: [true, true, false, false],
+  IN_PROGRESS: [true, true, true, true],
+  DONE: [false, true, true, true],
+  REVISIONS: [true, true, true, true],
 };
 
 const cases = STAGE_ORDER.flatMap((from) =>
@@ -41,10 +39,12 @@ describe('TaskStageContext', () => {
   });
 
   it('использует правила нового состояния при следующем переходе', () => {
-    const context = new TaskStageContext(Stage.PREPRODUCTION);
-    context.transitionTo(Stage.SOUND);
-    context.transitionTo(Stage.DELIVERY);
-    context.transitionTo(Stage.COLOR);
-    expect(context.current()).toBe(Stage.COLOR);
+    const context = new TaskStageContext(Stage.TODO);
+    context.transitionTo(Stage.IN_PROGRESS);
+    context.transitionTo(Stage.DONE);
+    expect(() => context.transitionTo(Stage.TODO)).toThrow(ValidationException);
+    context.transitionTo(Stage.REVISIONS);
+    context.transitionTo(Stage.TODO);
+    expect(context.current()).toBe(Stage.TODO);
   });
 });

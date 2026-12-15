@@ -134,6 +134,9 @@ export class ProjectsRepository implements IRepository<Project, CreateProjectDat
         where: { projectId, assigneeId: userId },
         data: { assigneeId: null, version: { increment: 1 } },
       });
+      await tx.projectEventParticipant.deleteMany({
+        where: { userId, event: { projectId } },
+      });
     });
   }
 

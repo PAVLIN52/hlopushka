@@ -107,7 +107,7 @@ describe('Участники проекта (US2, FR-009, FR-011)', () => {
           projectId,
           title: 'Снять интервью',
           type: TaskType.SHOOTING,
-          stage: Stage.PREPRODUCTION,
+          stage: Stage.TODO,
           rank: 'a0',
           assigneeId: borya.id,
           authorId: anya.id,

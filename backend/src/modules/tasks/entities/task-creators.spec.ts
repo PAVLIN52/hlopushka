@@ -32,12 +32,12 @@ describe('Создатели задач', () => {
   };
 
   it.each([
-    [TaskType.SHOOTING, new ShootingTaskCreator(), ShootingTask, Stage.PREPRODUCTION],
-    [TaskType.EDITING, new EditingTaskCreator(), EditingTask, Stage.EDITING],
-    [TaskType.COLOR, new ColorTaskCreator(), ColorTask, Stage.COLOR],
-    [TaskType.SOUND, new SoundTaskCreator(), SoundTask, Stage.SOUND],
-    [TaskType.GRAPHICS, new GraphicsTaskCreator(), GraphicsTask, Stage.PREPRODUCTION],
-    [TaskType.OTHER, new OtherTaskCreator(), OtherTask, Stage.PREPRODUCTION],
+    [TaskType.SHOOTING, new ShootingTaskCreator(), ShootingTask, Stage.TODO],
+    [TaskType.EDITING, new EditingTaskCreator(), EditingTask, Stage.TODO],
+    [TaskType.COLOR, new ColorTaskCreator(), ColorTask, Stage.TODO],
+    [TaskType.SOUND, new SoundTaskCreator(), SoundTask, Stage.TODO],
+    [TaskType.GRAPHICS, new GraphicsTaskCreator(), GraphicsTask, Stage.TODO],
+    [TaskType.OTHER, new OtherTaskCreator(), OtherTask, Stage.TODO],
   ] as const)(
     'создаёт задачу типа %s на нужном этапе и учитывает явно выбранный этап',
     (type, creator, entity, stage) => {
@@ -47,9 +47,9 @@ describe('Создатели задач', () => {
       expect(task.stage).toBe(stage);
       expect(task.isOverdue(now)).toBe(true);
 
-      const delivered = creator.create({ ...data, type, stage: Stage.DELIVERY });
-      expect(delivered.stage).toBe(Stage.DELIVERY);
-      expect(delivered.isOverdue(now)).toBe(false);
+      const done = creator.create({ ...data, type, stage: Stage.DONE });
+      expect(done.stage).toBe(Stage.DONE);
+      expect(done.isOverdue(now)).toBe(false);
     },
   );
 

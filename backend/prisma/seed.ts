@@ -16,7 +16,7 @@
  * Пароль у всех демо-пользователей одинаковый: DEMO_PASSWORD ниже.
  * Только для локальной базы — не используйте эти данные нигде ещё.
  */
-import { Prisma, Priority, PrismaClient, Stage, StudioRole, TaskType } from '@prisma/client';
+import { Prisma, Priority, PrismaClient, RsvpStatus, Stage, StudioRole, TaskType } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { generateNKeysBetween } from 'fractional-indexing';
 
@@ -31,14 +31,7 @@ const DEMO_USERS = {
 type DemoUserKey = keyof typeof DEMO_USERS;
 
 /** Порядок колонок доски (как `STAGE_ORDER` в shared). */
-const STAGES: readonly Stage[] = [
-  Stage.PREPRODUCTION,
-  Stage.SHOOTING,
-  Stage.EDITING,
-  Stage.COLOR,
-  Stage.SOUND,
-  Stage.DELIVERY,
-];
+const STAGES: readonly Stage[] = [Stage.TODO, Stage.IN_PROGRESS, Stage.DONE, Stage.REVISIONS];
 
 const STUDIO_NAME = 'Кадр';
 const CLIP_TITLE = 'Клип';
@@ -63,7 +56,7 @@ const CLIP_TASKS: DemoTask[] = [
     title: 'Утвердить сценарий клипа',
     description: 'Согласовать с группой раскадровку и список сцен.',
     type: TaskType.OTHER,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.HIGH,
     assignee: 'anya',
     deadlineInDays: -2,
@@ -71,7 +64,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Найти локацию для съёмки',
     type: TaskType.SHOOTING,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.MEDIUM,
     assignee: 'borya',
     deadlineInDays: 3,
@@ -79,7 +72,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Составить график съёмочных дней',
     type: TaskType.OTHER,
-    stage: Stage.PREPRODUCTION,
+    stage: Stage.TODO,
     priority: Priority.LOW,
     assignee: 'anya',
     deadlineInDays: null,
@@ -88,7 +81,7 @@ const CLIP_TASKS: DemoTask[] = [
     title: 'Снять интервью с солистом',
     description: 'Две камеры, петличка и запасной рекордер.',
     type: TaskType.SHOOTING,
-    stage: Stage.SHOOTING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.CRITICAL,
     assignee: 'borya',
     deadlineInDays: -1,
@@ -96,7 +89,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Отснять перебивки в студии',
     type: TaskType.SHOOTING,
-    stage: Stage.SHOOTING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.MEDIUM,
     assignee: 'borya',
     deadlineInDays: 5,
@@ -104,7 +97,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Черновой монтаж первого куплета',
     type: TaskType.EDITING,
-    stage: Stage.EDITING,
+    stage: Stage.IN_PROGRESS,
     priority: Priority.HIGH,
     assignee: 'borya',
     deadlineInDays: 7,
@@ -112,7 +105,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Собрать графику для заставки',
     type: TaskType.GRAPHICS,
-    stage: Stage.EDITING,
+    stage: Stage.REVISIONS,
     priority: Priority.LOW,
     assignee: null,
     deadlineInDays: 10,
@@ -120,7 +113,7 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Цветокоррекция студийных сцен',
     type: TaskType.COLOR,
-    stage: Stage.COLOR,
+    stage: Stage.REVISIONS,
     priority: Priority.MEDIUM,
     assignee: null,
     deadlineInDays: 12,
@@ -128,28 +121,81 @@ const CLIP_TASKS: DemoTask[] = [
   {
     title: 'Свести звук с фонограммой',
     type: TaskType.SOUND,
-    stage: Stage.SOUND,
+    stage: Stage.DONE,
     priority: Priority.HIGH,
     assignee: null,
     deadlineInDays: 12,
   },
   {
     title: 'Финальный мастер для площадок',
-    description: 'Дедлайн прошёл, но задача уже в «Сдаче» — просроченной не считается (FR-015).',
+    description: 'Дедлайн прошёл, но задача уже в «Готово» — просроченной не считается (FR-015).',
     type: TaskType.OTHER,
-    stage: Stage.DELIVERY,
+    stage: Stage.DONE,
     priority: Priority.CRITICAL,
     assignee: 'anya',
     deadlineInDays: -3,
   },
 ];
 
-/** Дата через `days` дней от сегодня, в 18:00 UTC. */
-function daysFromToday(days: number): Date {
+/** Смена / событие демо-проекта. */
+interface DemoEvent {
+  title: string;
+  description?: string;
+  location?: string;
+  dayOffset: number;
+  startHourUtc: number;
+  endHourUtc: number;
+  allDay?: boolean;
+  participants: Array<{ user: DemoUserKey; rsvpStatus: RsvpStatus }>;
+}
+
+const CLIP_EVENTS: DemoEvent[] = [
+  {
+    title: 'Скаут локации и замер света',
+    description: 'Осмотр павильона, проверка питания 380В и схемы подвеса.',
+    location: 'Кинозавод «Москино», павильон №2',
+    dayOffset: 1,
+    startHourUtc: 9,
+    endHourUtc: 12,
+    participants: [
+      { user: 'anya', rsvpStatus: RsvpStatus.ACCEPTED },
+      { user: 'borya', rsvpStatus: RsvpStatus.PENDING },
+    ],
+  },
+  {
+    title: 'Основная съёмочная смена (клип)',
+    description: 'Две камеры RED, дым-машина, мотор 10:00.',
+    location: 'Студия «Свет», ул. Правды 24с3',
+    dayOffset: 4,
+    startHourUtc: 7,
+    endHourUtc: 19,
+    participants: [
+      { user: 'anya', rsvpStatus: RsvpStatus.ACCEPTED },
+      { user: 'borya', rsvpStatus: RsvpStatus.ACCEPTED },
+    ],
+  },
+  {
+    title: 'Продюсерский созвон с лейблом',
+    description: 'Утверждение финальной версии и графика релиза.',
+    location: 'Онлайн (Zoom)',
+    dayOffset: 8,
+    startHourUtc: 13,
+    endHourUtc: 14,
+    participants: [{ user: 'anya', rsvpStatus: RsvpStatus.ACCEPTED }],
+  },
+];
+
+/** Дата через `days` дней от сегодня, в указанный час UTC. */
+function dateAtHourUtc(days: number, hourUtc: number): Date {
   const date = new Date();
   date.setUTCDate(date.getUTCDate() + days);
-  date.setUTCHours(18, 0, 0, 0);
+  date.setUTCHours(hourUtc, 0, 0, 0);
   return date;
+}
+
+/** Дата через `days` дней от сегодня, в 18:00 UTC. */
+function daysFromToday(days: number): Date {
+  return dateAtHourUtc(days, 18);
 }
 
 /** Элемент списка по кругу: `cycle(xs, i)` = `xs[i % xs.length]`. */
@@ -189,6 +235,7 @@ interface DemoProject {
   description: string;
   dueInDays: number;
   tasks: DemoTask[];
+  events?: DemoEvent[];
 }
 
 /**
@@ -251,6 +298,28 @@ async function createProject(
       authorId: users.anya,
     })),
   });
+
+  for (const event of project.events ?? []) {
+    await tx.projectEvent.create({
+      data: {
+        projectId: created.id,
+        title: event.title,
+        description: event.description ?? null,
+        location: event.location ?? null,
+        startAt: dateAtHourUtc(event.dayOffset, event.startHourUtc),
+        endAt: dateAtHourUtc(event.dayOffset, event.endHourUtc),
+        allDay: event.allDay ?? false,
+        createdById: users.anya,
+        participants: {
+          create: event.participants.map((p) => ({
+            userId: users[p.user],
+            rsvpStatus: p.rsvpStatus,
+            respondedAt: p.rsvpStatus === RsvpStatus.PENDING ? null : new Date(),
+          })),
+        },
+      },
+    });
+  }
 }
 
 async function main(): Promise<void> {
@@ -264,6 +333,7 @@ async function main(): Promise<void> {
         description: 'Музыкальный клип для группы: студийная съёмка и интервью.',
         dueInDays: 14,
         tasks: CLIP_TASKS,
+        events: CLIP_EVENTS,
       },
     ];
     if (big) {

@@ -19,8 +19,17 @@ module.exports = {
   projects: [
     // Юнит-тесты ООП-ядра: без БД и сети (принцип I).
     { ...base, displayName: 'core', rootDir: __dirname, testMatch: ['<rootDir>/src/core/**/*.spec.ts'] },
-    // Юнит-тесты модулей и common (доменные классы, guards), тоже без БД.
-    { ...base, displayName: 'unit', rootDir: __dirname, testMatch: ['<rootDir>/src/modules/**/*.spec.ts', '<rootDir>/src/common/**/*.spec.ts'] },
+    // Юнит-тесты модулей, инфраструктуры и common (доменные классы, guards, адаптеры), тоже без БД.
+    {
+      ...base,
+      displayName: 'unit',
+      rootDir: __dirname,
+      testMatch: [
+        '<rootDir>/src/modules/**/*.spec.ts',
+        '<rootDir>/src/common/**/*.spec.ts',
+        '<rootDir>/src/infrastructure/**/*.spec.ts',
+      ],
+    },
     // Интеграционные тесты с тестовой БД PostgreSQL.
     {
       ...base,

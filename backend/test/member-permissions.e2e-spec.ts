@@ -17,7 +17,7 @@ import {
 
 const STUDIO_NAME = 'Кадр';
 const PROJECT_TITLE = 'Клип';
-const TASK_BODY = { title: 'Снять интервью', type: TaskType.SHOOTING, stage: Stage.PREPRODUCTION };
+const TASK_BODY = { title: 'Снять интервью', type: TaskType.SHOOTING, stage: Stage.TODO };
 
 describe('Права роли MEMBER на сервере (US5, FR-011)', () => {
   let app: INestApplication;
@@ -145,27 +145,27 @@ describe('Права роли MEMBER на сервере (US5, FR-011)', () => {
   it('разрешает подключённому MEMBER чтение доски, перенос карточек, undo и redo (200 OK)', async () => {
     const boardRes = await member.agent.get(`/api/projects/${projectId}/board`).expect(200);
     const board = boardRes.body as BoardDto;
-    expect(board.columns.find(({ stage }) => stage === Stage.PREPRODUCTION)?.tasks).toEqual([task]);
+    expect(board.columns.find(({ stage }) => stage === Stage.TODO)?.tasks).toEqual([task]);
     expect(board.history).toEqual({ canUndo: false, canRedo: false });
 
     const moved = await member.agent
       .post(`/api/projects/${projectId}/tasks/${task.id}/move`)
-      .send({ expectedVersion: task.version, toStage: Stage.SHOOTING })
+      .send({ expectedVersion: task.version, toStage: Stage.IN_PROGRESS })
       .expect(200);
     expect(moved.body).toMatchObject({
-      task: { id: task.id, stage: Stage.SHOOTING, version: task.version + 1 },
+      task: { id: task.id, stage: Stage.IN_PROGRESS, version: task.version + 1 },
       history: { canUndo: true, canRedo: false },
     });
 
     const undone = await member.agent.post(`/api/projects/${projectId}/board/undo`).expect(200);
     expect(undone.body).toMatchObject({
-      task: { id: task.id, stage: Stage.PREPRODUCTION },
+      task: { id: task.id, stage: Stage.TODO },
       history: { canUndo: false, canRedo: true },
     });
 
     const redone = await member.agent.post(`/api/projects/${projectId}/board/redo`).expect(200);
     expect(redone.body).toMatchObject({
-      task: { id: task.id, stage: Stage.SHOOTING },
+      task: { id: task.id, stage: Stage.IN_PROGRESS },
       history: { canUndo: true, canRedo: false },
     });
   });

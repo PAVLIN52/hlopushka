@@ -161,6 +161,9 @@ export class StudiosRepository implements IRepository<Studio, CreateStudioData, 
             where: { project: { studioId }, assigneeId: userId },
             data: { assigneeId: null, version: { increment: 1 } },
           });
+          await tx.projectEventParticipant.deleteMany({
+            where: { userId, event: { project: { studioId } } },
+          });
           await tx.studioMember.delete({ where: where(userId) });
         },
       });

@@ -49,19 +49,21 @@ describe('Демо-данные (T097, T104)', () => {
     expect(clip.members.map((m) => m.user.email).sort()).toEqual(['anya@hlopushka.test', 'borya@hlopushka.test']);
   });
 
-  it('10 задач во всех шести этапах, с просроченными и с задачей без исполнителя', async () => {
+  it('10 задач во всех четырёх этапах, с просроченными и с задачей без исполнителя', async () => {
     await seed();
 
     const tasks = await tasksOf('Клип');
     const now = new Date();
-    const overdue = tasks.filter((t) => t.deadline !== null && t.deadline < now && t.stage !== Stage.DELIVERY);
+    const overdue = tasks.filter((t) => t.deadline !== null && t.deadline < now && t.stage !== Stage.DONE);
 
     expect(tasks).toHaveLength(10);
     expect(new Set(tasks.map((t) => t.stage))).toEqual(new Set(Object.values(Stage)));
     expect(overdue.map((t) => t.title).sort()).toEqual(['Снять интервью с солистом', 'Утвердить сценарий клипа']);
     expect(tasks.some((t) => t.assigneeId === null)).toBe(true);
-    // В «Сдаче» дедлайн прошёл, но задача не считается просроченной (FR-015).
-    expect(tasks.find((t) => t.stage === Stage.DELIVERY)?.deadline?.getTime()).toBeLessThan(now.getTime());
+    // В «Готово» есть задача с прошедшим дедлайном, но она не считается просроченной (FR-015).
+    expect(
+      tasks.some((t) => t.stage === Stage.DONE && t.deadline !== null && t.deadline.getTime() < now.getTime()),
+    ).toBe(true);
   });
 
   it('ключи порядка внутри колонки уникальны', async () => {
