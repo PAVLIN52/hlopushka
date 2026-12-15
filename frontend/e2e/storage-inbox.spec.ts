@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import { expect, test } from '@playwright/test';
@@ -126,5 +127,83 @@ test.describe('Инкремент 003 — Google Диск, «Пачка» мат
     await expect(memberAttachments.locator('[data-testid^="attachment-delete-"]')).toHaveCount(0);
 
     await memberContext.close();
+  });
+
+  test('Сценарий 5: Пакетная resumable-загрузка с прогрессом, баннером «Не закрывайте сайт» и загрузкой папки', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+
+    await login(page, DEMO_USERS.anya);
+    await openProjectBoard(page, PROJECT_TITLES.clip);
+    await page.getByRole('link', { name: 'Материалы', exact: true }).click();
+    await page.waitForURL(/\/projects\/[^/]+\/materials$/);
+
+    // Замедляем dev-upload на 400 мс, чтобы гарантированно проверить прогресс-бар и предупреждение.
+    await page.route('**/api/storage/dev-upload/**', async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await route.continue();
+    });
+
+    // 1. Пакетная загрузка 2 файлов в новый материал.
+    await page.getByRole('button', { name: 'Добавить материал' }).first().click();
+    const createDialog = page.getByTestId('create-material-dialog');
+    await expect(createDialog).toBeVisible();
+    await createDialog.getByTestId('material-title-input').fill('Пакет исходников со смены');
+    await createDialog.getByTestId('material-file-input').setInputFiles([
+      {
+        name: 'cam-a-notes.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('Camera A LUT and exposure notes'),
+      },
+      {
+        name: 'cam-b-notes.txt',
+        mimeType: 'text/plain',
+        buffer: Buffer.from('Camera B sync timecode notes'),
+      },
+    ]);
+    await createDialog.getByTestId('create-material-submit').click();
+
+    await expect(createDialog.getByTestId('upload-do-not-close-warning')).toBeVisible();
+    await expect(createDialog.getByTestId('upload-overall-progress')).toBeVisible();
+    await expect(createDialog).toBeHidden({ timeout: 15_000 });
+
+    const batchCard = page
+      .locator('[data-testid^="material-card-"]')
+      .filter({ hasText: 'Пакет исходников со смены' });
+    await expect(batchCard).toBeVisible();
+    await expect(batchCard.getByText('cam-a-notes.txt')).toBeVisible();
+    await expect(batchCard.getByText('cam-b-notes.txt')).toBeVisible();
+
+    // Убираем искусственную задержку перед загрузкой папки.
+    await page.unroute('**/api/storage/dev-upload/**');
+
+    // 2. Загрузка целой папки с вложенной структурой в существующий материал.
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hlopushka-folder-e2e-'));
+    const shootDir = path.join(tmpRoot, 'День 1 — Съёмка');
+    try {
+      fs.mkdirSync(path.join(shootDir, 'Камера A'), { recursive: true });
+      fs.mkdirSync(path.join(shootDir, 'Звук'), { recursive: true });
+      fs.writeFileSync(path.join(shootDir, 'Камера A', 'clip01.txt'), 'clip-01-data');
+      fs.writeFileSync(path.join(shootDir, 'Звук', 'audio01.txt'), 'audio-01-data');
+      fs.writeFileSync(path.join(shootDir, '.DS_Store'), 'junk');
+
+      await batchCard.getByTestId('upload-folder-input').setInputFiles(shootDir);
+
+      const folderGroup = batchCard.getByTestId('attachment-folder-group');
+      await expect(folderGroup).toBeVisible({ timeout: 15_000 });
+      await expect(folderGroup).toContainText('День 1 — Съёмка');
+      await expect(folderGroup).toContainText('2');
+
+      // Раскрываем папку и проверяем вложенные пути (без .DS_Store).
+      await folderGroup.getByRole('button').first().click();
+      await expect(folderGroup).toContainText('clip01.txt');
+      await expect(folderGroup).toContainText('audio01.txt');
+      await expect(folderGroup).not.toContainText('.DS_Store');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      await context.close();
+    }
   });
 });

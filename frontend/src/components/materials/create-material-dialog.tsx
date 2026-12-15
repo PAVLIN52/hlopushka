@@ -1,7 +1,8 @@
 'use client';
 
-import { Paperclip, Upload, X } from 'lucide-react';
-import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Folder, Paperclip, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { toast } from 'sonner';
 
 import type { CreateInboxItemDto } from '@hlopushka/shared';
 
@@ -19,10 +20,14 @@ import {
 import { Label } from '@/components/ui/label';
 
 import { FormField } from '@/components/auth/form-field';
+import { UploadDropzone } from '@/components/materials/upload-dropzone';
+import { UploadProgressPanel } from '@/components/materials/upload-progress-panel';
 import { toFieldErrors } from '@/features/auth/field-errors';
+import { detectTopFolderName } from '@/features/materials/folder-entries';
 import { formatFileSize, isValidHttpUrl } from '@/features/materials/format-file-size';
-import { useUploadAttachment } from '@/features/materials/use-attachments';
+import type { QueuedFileInput } from '@/features/materials/upload-types';
 import { useCreateInboxItem } from '@/features/materials/use-inbox';
+import { useUploadQueue } from '@/features/materials/use-upload-queue';
 
 export interface CreateMaterialDialogProps {
   projectId: string;
@@ -30,10 +35,41 @@ export interface CreateMaterialDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-/** Диалог добавления нового материала в «Пачку» проекта (заметка, ссылка и/или файл). */
+function pluralizeFiles(count: number): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  if (mod100 >= 11 && mod100 <= 14) return 'файлов';
+  if (mod10 === 1) return 'файл';
+  if (mod10 >= 2 && mod10 <= 4) return 'файла';
+  return 'файлов';
+}
+
+function getStagedFileKey(item: QueuedFileInput): string {
+  return `${item.relativePath ?? item.file.name}::${item.file.size}::${item.file.lastModified}`;
+}
+
+/** Диалог добавления нового материала в «Пачку» проекта (название, ссылка и/или файлы и папки). */
 export function CreateMaterialDialog({ projectId, open, onOpenChange }: CreateMaterialDialogProps) {
+  const [isUploading, setIsUploading] = useState(false);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && isUploading) {
+      toast.warning('Дождитесь окончания загрузки или нажмите «Отменить всё»');
+      return;
+    }
+    if (!nextOpen) {
+      setIsUploading(false);
+    }
+    onOpenChange(nextOpen);
+  };
+
+  const handleCompleteClose = () => {
+    setIsUploading(false);
+    onOpenChange(false);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         data-testid="create-material-dialog"
         className="max-h-[90vh] overflow-y-auto sm:max-w-lg"
@@ -41,7 +77,8 @@ export function CreateMaterialDialog({ projectId, open, onOpenChange }: CreateMa
         {open && (
           <CreateMaterialFormContent
             projectId={projectId}
-            onClose={() => onOpenChange(false)}
+            onClose={handleCompleteClose}
+            onUploadingChange={setIsUploading}
           />
         )}
       </DialogContent>
@@ -52,19 +89,36 @@ export function CreateMaterialDialog({ projectId, open, onOpenChange }: CreateMa
 interface CreateMaterialFormContentProps {
   projectId: string;
   onClose: () => void;
+  onUploadingChange: (isUploading: boolean) => void;
 }
 
-function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormContentProps) {
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
+function CreateMaterialFormContent({
+  projectId,
+  onClose,
+  onUploadingChange,
+}: CreateMaterialFormContentProps) {
   const createInboxItem = useCreateInboxItem(projectId);
-  const uploadAttachment = useUploadAttachment(projectId);
+  const uploadQueue = useUploadQueue(projectId);
 
   const [title, setTitle] = useState('');
   const [externalUrl, setExternalUrl] = useState('');
   const [externalLinkName, setExternalLinkName] = useState('');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<QueuedFileInput[]>([]);
+  const [createdInboxItemId, setCreatedInboxItemId] = useState<string | null>(null);
   const [touched, setTouched] = useState(false);
+
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
+
+  useEffect(() => {
+    onUploadingChangeRef.current(uploadQueue.summary.isUploading);
+  }, [uploadQueue.summary.isUploading]);
+
+  useEffect(() => {
+    return () => {
+      onUploadingChangeRef.current(false);
+    };
+  }, []);
 
   const trimmedTitle = title.trim();
   const trimmedUrl = externalUrl.trim();
@@ -85,22 +139,61 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
     ? toFieldErrors(createInboxItem.error)
     : { fields: {}, common: null };
 
-  const isBusy = createInboxItem.isPending || uploadAttachment.isPending;
+  const isUploading = uploadQueue.summary.isUploading;
+  const isBusy = createInboxItem.isPending || isUploading;
+  const isMaterialCreated = createdInboxItemId !== null;
 
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0] ?? null;
-    setSelectedFile(file);
+  const stagedFolderName = useMemo(
+    () => detectTopFolderName(selectedFiles),
+    [selectedFiles],
+  );
+  const stagedTotalBytes = useMemo(
+    () => selectedFiles.reduce((acc, item) => acc + item.file.size, 0),
+    [selectedFiles],
+  );
+
+  const handleFilesSelected = (incoming: readonly QueuedFileInput[]) => {
+    if (incoming.length === 0) return;
+
+    setSelectedFiles((prev) => {
+      const seen = new Set(prev.map(getStagedFileKey));
+      const merged = [...prev];
+      for (const item of incoming) {
+        const key = getStagedFileKey(item);
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+      }
+      return merged;
+    });
+
+    if (title.trim().length === 0) {
+      const detectedFolder = detectTopFolderName(incoming);
+      if (detectedFolder) {
+        setTitle(detectedFolder);
+      }
+    }
   };
 
-  const handleClearFile = () => {
-    setSelectedFile(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
+  const handleRemoveStagedFile = (keyToRemove: string) => {
+    setSelectedFiles((prev) => prev.filter((item) => getStagedFileKey(item) !== keyToRemove));
+  };
+
+  const handleClearStagedFiles = () => {
+    setSelectedFiles([]);
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
+    if (isMaterialCreated && selectedFiles.length === 0) {
+      if (!isUploading) {
+        onClose();
+      }
+      return;
+    }
+
     setTouched(true);
 
     if (trimmedTitle.length === 0 || trimmedTitle.length > 200) return;
@@ -115,20 +208,33 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
     };
 
     try {
-      const created = await createInboxItem.mutateAsync(dto);
-
-      if (selectedFile) {
-        try {
-          await uploadAttachment.mutateAsync({
-            file: selectedFile,
-            inboxItemId: created.id,
-          });
-        } catch {
-          // Уведомление об ошибке загрузки уже показано хуком; материал создан, закрываем диалог.
-        }
+      let targetInboxItemId = createdInboxItemId;
+      if (!targetInboxItemId) {
+        const created = await createInboxItem.mutateAsync(dto);
+        targetInboxItemId = created.id;
+        setCreatedInboxItemId(created.id);
       }
 
-      onClose();
+      if (selectedFiles.length === 0) {
+        onClose();
+        return;
+      }
+
+      const filesToUpload = selectedFiles;
+      setSelectedFiles([]);
+
+      const batchResult = await uploadQueue.enqueueAndUpload(filesToUpload, {
+        inboxItemId: targetInboxItemId,
+      });
+
+      if (batchResult.failed === 0 && batchResult.cancelled === 0) {
+        toast.success(
+          batchResult.completed.length === 1
+            ? 'Файл загружен'
+            : `Загружено файлов: ${batchResult.completed.length}`,
+        );
+        onClose();
+      }
     } catch {
       // Ошибка создания материала отображается через state мутации и toast в хуке.
     }
@@ -139,8 +245,8 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
       <DialogHeader>
         <DialogTitle>Новый материал в «Пачку»</DialogTitle>
         <DialogDescription>
-          Сохраните правки клиента, референс, ссылку или файл — позже материал можно перевести в
-          задачу на доске в один клик.
+          Сохраните правки клиента, референс, ссылку, файлы или целую папку — позже материал можно
+          перевести в задачу на доске в один клик.
         </DialogDescription>
       </DialogHeader>
 
@@ -161,7 +267,7 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           error={localTitleError ?? fields.title}
-          disabled={isBusy}
+          disabled={isBusy || isMaterialCreated}
         />
 
         <div className="grid gap-3 rounded-lg border bg-muted/30 p-3">
@@ -177,7 +283,7 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
               value={externalUrl}
               onChange={(event) => setExternalUrl(event.target.value)}
               error={localUrlError ?? fields.externalUrl}
-              disabled={isBusy}
+              disabled={isBusy || isMaterialCreated}
             />
 
             <FormField
@@ -189,70 +295,125 @@ function CreateMaterialFormContent({ projectId, onClose }: CreateMaterialFormCon
               value={externalLinkName}
               onChange={(event) => setExternalLinkName(event.target.value)}
               error={fields.externalLinkName}
-              disabled={isBusy}
+              disabled={isBusy || isMaterialCreated}
             />
           </div>
         </div>
 
         <div className="grid gap-2">
-          <Label htmlFor="material-file">Прикрепить файл (опционально)</Label>
-          <input
-            ref={fileInputRef}
-            id="material-file"
-            type="file"
-            data-testid="material-file-input"
-            className="hidden"
-            onChange={handleFileChange}
-            disabled={isBusy}
-          />
+          <Label>Файлы / папки (опционально)</Label>
 
-          {selectedFile ? (
-            <div className="flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2 text-sm">
-              <div className="flex min-w-0 items-center gap-2">
-                <Paperclip className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="truncate font-medium">{selectedFile.name}</span>
-                <span className="shrink-0 text-xs text-muted-foreground">
-                  {formatFileSize(selectedFile.size)}
-                </span>
+          {!isMaterialCreated && (
+            <UploadDropzone
+              fileInputTestId="material-file-input"
+              onFilesSelected={handleFilesSelected}
+              disabled={isBusy}
+            />
+          )}
+
+          {selectedFiles.length > 0 && (
+            <div
+              data-testid="material-staged-files"
+              className="grid gap-2 rounded-lg border bg-background p-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                  {stagedFolderName ? (
+                    <>
+                      <Folder
+                        className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {stagedFolderName} — {selectedFiles.length}{' '}
+                        {pluralizeFiles(selectedFiles.length)} ({formatFileSize(stagedTotalBytes)})
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Paperclip className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span>
+                        Выбрано: {selectedFiles.length} {pluralizeFiles(selectedFiles.length)} (
+                        {formatFileSize(stagedTotalBytes)})
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={handleClearStagedFiles}
+                  disabled={isBusy}
+                >
+                  Очистить
+                </Button>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Убрать выбранный файл"
-                onClick={handleClearFile}
-                disabled={isBusy}
-              >
-                <X className="size-3.5" aria-hidden="true" />
-              </Button>
-            </div>
-          ) : (
-            <div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={isBusy}
-              >
-                <Upload aria-hidden="true" />
-                Выбрать файл
-              </Button>
+
+              <ul className="grid max-h-40 gap-1 overflow-y-auto pr-0.5">
+                {selectedFiles.map((item) => {
+                  const key = getStagedFileKey(item);
+                  const displayName = item.relativePath ?? item.file.name;
+                  return (
+                    <li
+                      key={key}
+                      className="flex items-center justify-between gap-2 rounded-md bg-muted/30 px-2 py-1 text-xs"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-foreground" title={displayName}>
+                          {displayName}
+                        </span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                          {formatFileSize(item.file.size)}
+                        </span>
+                      </div>
+
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Убрать ${displayName}`}
+                        onClick={() => handleRemoveStagedFile(key)}
+                        disabled={isBusy}
+                      >
+                        <X className="size-3" aria-hidden="true" />
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
+
+          <UploadProgressPanel
+            items={uploadQueue.items}
+            summary={uploadQueue.summary}
+            onRetry={uploadQueue.retryItem}
+            onCancel={uploadQueue.cancelItem}
+            onCancelAll={uploadQueue.cancelAll}
+          />
         </div>
 
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline" disabled={isBusy} />}>
-            Отмена
-          </DialogClose>
-          <Button type="submit" data-testid="create-material-submit" disabled={isBusy}>
-            {uploadAttachment.isPending
-              ? 'Загружаем файл…'
-              : createInboxItem.isPending
-                ? 'Сохраняем…'
-                : 'Добавить материал'}
-          </Button>
+          {isMaterialCreated ? (
+            <Button type="button" onClick={onClose} disabled={isUploading}>
+              {isUploading ? 'Загружаем файлы…' : 'Готово'}
+            </Button>
+          ) : (
+            <>
+              <DialogClose render={<Button type="button" variant="outline" disabled={isBusy} />}>
+                Отмена
+              </DialogClose>
+              <Button type="submit" data-testid="create-material-submit" disabled={isBusy}>
+                {isUploading
+                  ? 'Загружаем файлы…'
+                  : createInboxItem.isPending
+                    ? 'Сохраняем…'
+                    : 'Добавить материал'}
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </form>
     </>
