@@ -17,6 +17,7 @@ import { AttachmentsRepository } from './attachments.repository';
 import { AttachmentsQueryDto } from './dto/attachments-query.dto';
 import { CompleteResumableUploadRequestDto } from './dto/complete-resumable-upload.dto';
 import { CreateLinkAttachmentDto } from './dto/create-link-attachment.dto';
+import { DeleteFolderAttachmentsQueryDto } from './dto/delete-folder-attachments.dto';
 import { InitResumableUploadRequestDto } from './dto/init-resumable-upload.dto';
 import { UploadAttachmentDto } from './dto/upload-attachment.dto';
 
@@ -31,6 +32,7 @@ const MAX_RELATIVE_PATH_DEPTH = 10;
 const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const FOLDER_TASKS = 'Задачи';
 const FOLDER_MATERIALS = 'Материалы';
+const GOOGLE_DRIVE_FOLDER_LINK_RE = /^https:\/\/drive\.google\.com\/drive\/folders\/([^/?#]+)/;
 
 /** Активная серверная сессия прямой чанковой загрузки файла. */
 interface IActiveUploadSession {
@@ -586,6 +588,96 @@ export class AttachmentsService implements OnModuleDestroy {
           error instanceof Error ? error.stack : undefined,
         );
       }
+    }
+  }
+
+  /**
+   * Удаляет загруженную папку целиком: все её вложения в БД и файлы (или саму папку целиком)
+   * в облачном хранилище. Если на ту же папку Google Диска ссылаются другие задачи/материалы
+   * проекта, удаляются только файлы целевой группы.
+   */
+  public async removeFolder(
+    projectId: string,
+    query: DeleteFolderAttachmentsQueryDto,
+  ): Promise<void> {
+    const folderName = query.folderName.trim();
+    if (
+      folderName.length === 0 ||
+      folderName === '.' ||
+      folderName === '..' ||
+      /[/\\\0\r\n]/.test(folderName)
+    ) {
+      throw new ValidationException('Некорректное название папки', folderName, ErrorCodes.VALIDATION);
+    }
+
+    const project = await this.repo.findProjectWithStudio(projectId);
+    if (!project) {
+      throw new NotFoundException('Проект не найден', projectId, ErrorCodes.PROJECT_NOT_FOUND);
+    }
+
+    const scoped = await this.repo.findByProject(projectId, {
+      taskId: query.taskId,
+      inboxItemId: query.inboxItemId,
+    });
+    const folderPrefix = `${folderName}/`;
+    const folderItems = scoped.filter((row) => row.relativePath?.startsWith(folderPrefix));
+
+    if (folderItems.length === 0) {
+      throw new NotFoundException('Папка не найдена', folderName, ErrorCodes.ATTACHMENT_NOT_FOUND);
+    }
+
+    const idsToDelete = folderItems.map((row) => row.id);
+    const folderLink = folderItems.find((row) => row.folderWebViewLink)?.folderWebViewLink ?? null;
+    const driveFolderMatch = folderLink ? GOOGLE_DRIVE_FOLDER_LINK_RE.exec(folderLink) : null;
+    const googleDriveFolderId = driveFolderMatch?.[1] ? decodeURIComponent(driveFolderMatch[1]) : null;
+
+    let canDeleteWholeDriveFolder = false;
+    if (folderLink && googleDriveFolderId) {
+      const otherRefs = await this.repo.countOtherAttachmentsWithFolderLink(
+        projectId,
+        folderLink,
+        idsToDelete,
+      );
+      canDeleteWholeDriveFolder = otherRefs === 0;
+    }
+
+    await this.repo.deleteManyByIds(idsToDelete);
+
+    const cloudItems = folderItems.filter((row) => row.provider !== StorageProvider.EXTERNAL_LINK);
+    if (cloudItems.length === 0) return;
+
+    try {
+      const { provider, credentials } = await this.storage.resolveProviderForStudio(
+        project.studioId,
+      );
+
+      if (canDeleteWholeDriveFolder && googleDriveFolderId && provider.provider === StorageProvider.GOOGLE_DRIVE) {
+        await provider.deleteFile(googleDriveFolderId, credentials);
+      } else {
+        for (const item of cloudItems) {
+          try {
+            await provider.deleteFile(item.providerFileId, credentials);
+          } catch (fileError: unknown) {
+            AppLogger.getInstance().error(
+              `Не удалось удалить файл ${item.providerFileId} при удалении папки «${folderName}»: ${
+                fileError instanceof Error ? fileError.message : String(fileError)
+              }`,
+              AttachmentsService.name,
+              fileError instanceof Error ? fileError.stack : undefined,
+            );
+          }
+        }
+      }
+
+      provider.invalidateStudioCache(project.studioId);
+    } catch (error: unknown) {
+      AppLogger.getInstance().error(
+        `Не удалось очистить папку «${folderName}» в облачном хранилище: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        AttachmentsService.name,
+        error instanceof Error ? error.stack : undefined,
+      );
     }
   }
 
