@@ -27,6 +27,7 @@ import { AttachmentsService } from './attachments.service';
 import { AttachmentsQueryDto } from './dto/attachments-query.dto';
 import { CompleteResumableUploadRequestDto } from './dto/complete-resumable-upload.dto';
 import { CreateLinkAttachmentDto } from './dto/create-link-attachment.dto';
+import { DeleteFolderAttachmentsQueryDto } from './dto/delete-folder-attachments.dto';
 import { InitResumableUploadRequestDto } from './dto/init-resumable-upload.dto';
 import { UploadAttachmentDto } from './dto/upload-attachment.dto';
 
@@ -108,6 +109,16 @@ export class AttachmentsController {
     @Body() dto: CreateLinkAttachmentDto,
   ): Promise<AttachmentDto> {
     return this.attachments.createExternalLink(projectId, user.id, dto);
+  }
+
+  @Delete('folder')
+  @ProjectAccess(ProjectAction.MANAGE)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  public async removeFolder(
+    @Param('id', PROJECT_ID) projectId: string,
+    @Query() query: DeleteFolderAttachmentsQueryDto,
+  ): Promise<void> {
+    await this.attachments.removeFolder(projectId, query);
   }
 
   @Delete(':attachmentId')

@@ -193,6 +193,30 @@ export class AttachmentsRepository
     await this.prisma.attachment.delete({ where: { id } });
   }
 
+  /** Пакетно удаляет вложения по списку идентификаторов. */
+  public async deleteManyByIds(ids: readonly string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    const result = await this.prisma.attachment.deleteMany({
+      where: { id: { in: [...ids] } },
+    });
+    return result.count;
+  }
+
+  /** Проверяет, есть ли в проекте другие вложения, ссылающиеся на ту же папку Google Диска. */
+  public async countOtherAttachmentsWithFolderLink(
+    projectId: string,
+    folderWebViewLink: string,
+    excludeIds: readonly string[],
+  ): Promise<number> {
+    return this.prisma.attachment.count({
+      where: {
+        projectId,
+        folderWebViewLink,
+        id: { notIn: [...excludeIds] },
+      },
+    });
+  }
+
   /** Возвращает проект и данные его студии (для определения облачного хранилища и папок). */
   public async findProjectWithStudio(projectId: string): Promise<ProjectWithStudio | null> {
     const row = await this.prisma.project.findUnique({

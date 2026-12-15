@@ -157,6 +157,33 @@ class FakeAttachmentsRepository {
     this.store.delete(id);
   }
 
+  public async deleteManyByIds(ids: readonly string[]): Promise<number> {
+    let deleted = 0;
+    for (const id of ids) {
+      if (this.store.delete(id)) deleted += 1;
+    }
+    return deleted;
+  }
+
+  public async countOtherAttachmentsWithFolderLink(
+    projectId: string,
+    folderWebViewLink: string,
+    excludeIds: readonly string[],
+  ): Promise<number> {
+    const excluded = new Set(excludeIds);
+    let count = 0;
+    for (const row of this.store.values()) {
+      if (
+        row.projectId === projectId &&
+        row.folderWebViewLink === folderWebViewLink &&
+        !excluded.has(row.id)
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   public async findProjectWithStudio(projectId: string): Promise<ProjectWithStudio | null> {
     return this.projects.get(projectId) ?? null;
   }
@@ -846,6 +873,109 @@ describe('AttachmentsService', () => {
       await expect(
         service.completeResumableUpload(PROJECT_1, USER_ID, session.sessionId, {}),
       ).rejects.toMatchObject({ code: ErrorCodes.UPLOAD_SESSION_NOT_FOUND });
+    });
+  });
+
+  describe('removeFolder()', () => {
+    it('удаляет всю папку на Google Диске одним вызовом deleteFile(folderId) и очищает кэш студии', async () => {
+      const folderLink = 'https://drive.google.com/drive/folders/drive-folder-abc';
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-1',
+        name: 'clip01.mp4',
+        relativePath: 'День 1/Камера A/clip01.mp4',
+        folderWebViewLink: folderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 100n,
+        webViewLink: 'https://drive.google.com/file/d/file-1/view',
+        uploadedById: USER_ID,
+      });
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-2',
+        name: 'sound.wav',
+        relativePath: 'День 1/Звук/sound.wav',
+        folderWebViewLink: folderLink,
+        mimeType: 'audio/wav',
+        sizeBytes: 50n,
+        webViewLink: 'https://drive.google.com/file/d/file-2/view',
+        uploadedById: USER_ID,
+      });
+      const keepStandalone = await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-keep',
+        name: 'standalone.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 20n,
+        webViewLink: 'https://drive.google.com/file/d/file-keep/view',
+        uploadedById: USER_ID,
+      });
+
+      const invalidateSpy = jest.spyOn(provider, 'invalidateStudioCache');
+
+      await service.removeFolder(PROJECT_1, {
+        folderName: 'День 1',
+        inboxItemId: INBOX_1,
+      });
+
+      expect(repo.store.size).toBe(1);
+      expect(repo.store.has(keepStandalone.id)).toBe(true);
+      expect(provider.deletedCalls).toEqual([{ fileId: 'drive-folder-abc', credentials }]);
+      expect(invalidateSpy).toHaveBeenCalledWith(STUDIO_ID);
+    });
+
+    it('удаляет файлы поштучно, если на ту же папку Google Диска ссылается другой материал проекта', async () => {
+      const sharedFolderLink = 'https://drive.google.com/drive/folders/shared-folder-1';
+      await repo.create({
+        projectId: PROJECT_1,
+        inboxItemId: INBOX_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-in-inbox',
+        name: 'clip01.mp4',
+        relativePath: 'День 1/clip01.mp4',
+        folderWebViewLink: sharedFolderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 100n,
+        webViewLink: 'https://drive.google.com/file/d/file-in-inbox/view',
+        uploadedById: USER_ID,
+      });
+      await repo.create({
+        projectId: PROJECT_1,
+        taskId: TASK_1,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        providerFileId: 'file-in-task',
+        name: 'clip02.mp4',
+        relativePath: 'День 1/clip02.mp4',
+        folderWebViewLink: sharedFolderLink,
+        mimeType: 'video/mp4',
+        sizeBytes: 120n,
+        webViewLink: 'https://drive.google.com/file/d/file-in-task/view',
+        uploadedById: USER_ID,
+      });
+
+      await service.removeFolder(PROJECT_1, {
+        folderName: 'День 1',
+        inboxItemId: INBOX_1,
+      });
+
+      expect(provider.deletedCalls).toEqual([{ fileId: 'file-in-inbox', credentials }]);
+      expect(repo.store.size).toBe(1);
+    });
+
+    it('отклоняет некорректное имя папки и бросает 404, если папка не найдена', async () => {
+      await expect(
+        service.removeFolder(PROJECT_1, { folderName: '../secret' }),
+      ).rejects.toMatchObject({ code: ErrorCodes.VALIDATION });
+
+      await expect(
+        service.removeFolder(PROJECT_1, { folderName: 'Несуществующая папка' }),
+      ).rejects.toMatchObject({ code: ErrorCodes.ATTACHMENT_NOT_FOUND });
     });
   });
 });

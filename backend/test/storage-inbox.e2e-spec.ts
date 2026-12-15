@@ -374,5 +374,71 @@ describe('Хранилище студии, «Пачка» материалов �
         .expect(404);
       expect(afterAbortRes.body.code).toBe('UPLOAD_SESSION_NOT_FOUND');
     });
+
+    it('удаляет загруженную папку целиком через DELETE /attachments/folder (HEAD — 204, MEMBER — 403)', async () => {
+      const inboxItem = (
+        await head.agent
+          .post(`/api/projects/${projectId}/inbox`)
+          .send({ title: 'Папка для удаления' })
+          .expect(201)
+      ).body as InboxItemDto;
+
+      const uploadedIds: string[] = [];
+      for (const relPath of ['Смена 2/Камера A/a1.txt', 'Смена 2/Звук/s1.txt']) {
+        const fileName = relPath.split('/').pop()!;
+        const session = (
+          await head.agent
+            .post(`/api/projects/${projectId}/attachments/upload-sessions`)
+            .send({
+              fileName,
+              mimeType: 'text/plain',
+              sizeBytes: 4,
+              inboxItemId: inboxItem.id,
+              relativePath: relPath,
+            })
+            .expect(201)
+        ).body as ResumableUploadSessionDto;
+
+        const uploadPath = new URL(session.uploadUrl).pathname;
+        await head.agent
+          .put(uploadPath)
+          .set('Content-Type', 'application/octet-stream')
+          .send(Buffer.from('test', 'utf8'))
+          .expect(200);
+
+        const att = (
+          await head.agent
+            .post(`/api/projects/${projectId}/attachments/upload-sessions/${session.sessionId}/complete`)
+            .send({})
+            .expect(201)
+        ).body as AttachmentDto;
+        uploadedIds.push(att.providerFileId);
+      }
+
+      // MEMBER не может удалить папку целиком.
+      await member.agent
+        .delete(`/api/projects/${projectId}/attachments/folder`)
+        .query({ folderName: 'Смена 2', inboxItemId: inboxItem.id })
+        .expect(403);
+
+      // HEAD удаляет папку в 1 запрос.
+      await head.agent
+        .delete(`/api/projects/${projectId}/attachments/folder`)
+        .query({ folderName: 'Смена 2', inboxItemId: inboxItem.id })
+        .expect(204);
+
+      const remaining = (
+        await head.agent
+          .get(`/api/projects/${projectId}/attachments`)
+          .query({ inboxItemId: inboxItem.id })
+          .expect(200)
+      ).body as AttachmentDto[];
+      expect(remaining).toHaveLength(0);
+
+      for (const fileId of uploadedIds) {
+        const res = await head.agent.get(`/api/storage/dev-files/${fileId}`);
+        expect([403, 404]).toContain(res.status);
+      }
+    });
   });
 });
