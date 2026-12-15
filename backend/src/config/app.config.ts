@@ -17,6 +17,22 @@ export interface IGoogleDriveConfig {
   redirectUri: string;
 }
 
+/** Настройки Telegram-бота (облачный Bot API или Local Bot API Server). */
+export interface ITelegramConfig {
+  botToken: string;
+  botUsername: string | null;
+  webhookSecret: string;
+  apiBaseUrl: string;
+  pollingEnabled: boolean;
+}
+
+/** Настройки Gemini API (включая проксируемый `baseUrl` для обхода геоблока). */
+export interface IGeminiConfig {
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+}
+
 /** Проверенная конфигурация приложения. */
 export interface AppConfig {
   port: number;
@@ -29,6 +45,8 @@ export interface AppConfig {
   storageMaxUploadBytes: number;
   storageMaxResumableUploadBytes: number;
   googleDrive: IGoogleDriveConfig | null;
+  telegram: ITelegramConfig | null;
+  gemini: IGeminiConfig | null;
   smtp: ISmtpConfig | null;
   isProduction: boolean;
 }
@@ -39,6 +57,9 @@ const DEFAULT_SMTP_PORT = 587;
 const DEFAULT_SMTP_FROM = 'Хлопушка <noreply@hlopushka.local>';
 const DEFAULT_STORAGE_MAX_UPLOAD_MB = 50;
 const DEFAULT_STORAGE_MAX_RESUMABLE_UPLOAD_MB = 10240;
+const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 const BYTES_PER_MIB = 1024 * 1024;
 
 /** Разбирает необязательную конфигурацию Google Drive OAuth2; при неполных данных возвращает `null`. */
@@ -85,6 +106,38 @@ function parseStorageMaxResumableUploadBytes(env: NodeJS.ProcessEnv): number {
     );
   }
   return Math.max(1, maxMb) * BYTES_PER_MIB;
+}
+
+/** Разбирает необязательную конфигурацию Telegram-бота; при пустом токене возвращает `null`. */
+function parseTelegramConfig(env: NodeJS.ProcessEnv, fallbackSecret: string): ITelegramConfig | null {
+  const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) return null;
+
+  const rawUsername = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') ?? '';
+  const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || fallbackSecret;
+  const apiBaseUrl = (env.TELEGRAM_API_BASE_URL?.trim() || DEFAULT_TELEGRAM_API_BASE_URL).replace(
+    /\/+$/,
+    '',
+  );
+  const pollingEnabled = env.TELEGRAM_POLLING_ENABLED === 'true';
+
+  return {
+    botToken,
+    botUsername: rawUsername.length > 0 ? rawUsername : null,
+    webhookSecret,
+    apiBaseUrl,
+    pollingEnabled,
+  };
+}
+
+/** Разбирает необязательную конфигурацию Gemini API; при пустом ключе возвращает `null`. */
+function parseGeminiConfig(env: NodeJS.ProcessEnv): IGeminiConfig | null {
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const baseUrl = (env.GEMINI_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, '');
+  return { apiKey, model, baseUrl };
 }
 
 /** Разбирает необязательную конфигурацию SMTP; при пустом `SMTP_HOST` возвращает `null`. */
@@ -172,6 +225,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     storageMaxUploadBytes: parseStorageMaxUploadBytes(env),
     storageMaxResumableUploadBytes: parseStorageMaxResumableUploadBytes(env),
     googleDrive: parseGoogleDriveConfig(env, publicApiUrl),
+    telegram: parseTelegramConfig(env, encryptionKey),
+    gemini: parseGeminiConfig(env),
     smtp: parseSmtpConfig(env),
     isProduction: env.NODE_ENV === 'production',
   };

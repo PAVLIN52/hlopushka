@@ -52,6 +52,8 @@ function createConfig(withGoogleDrive = true): AppConfig {
         }
       : null,
     smtp: null,
+    telegram: null,
+    gemini: null,
     isProduction: false,
   };
 }

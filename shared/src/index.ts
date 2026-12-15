@@ -8,3 +8,4 @@ export * from './contracts/tasks';
 export * from './contracts/calendar';
 export * from './contracts/storage';
 export * from './contracts/inbox';
+export * from './contracts/telegram';

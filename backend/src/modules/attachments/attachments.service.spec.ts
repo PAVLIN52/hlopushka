@@ -54,6 +54,8 @@ function buildTestConfig(): AppConfig {
     storageMaxUploadBytes: MAX_UPLOAD_BYTES,
     storageMaxResumableUploadBytes: MAX_RESUMABLE_UPLOAD_BYTES,
     googleDrive: null,
+    telegram: null,
+    gemini: null,
     smtp: null,
     isProduction: false,
   };
