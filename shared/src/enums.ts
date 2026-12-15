@@ -81,3 +81,40 @@ export const RSVP_STATUS_LABELS: Readonly<Record<RsvpStatus, string>> = {
   [RsvpStatus.ACCEPTED]: 'Пойду',
   [RsvpStatus.DECLINED]: 'Не смогу',
 };
+
+/** Провайдер облачного хранилища вложений. */
+export enum StorageProvider {
+  GOOGLE_DRIVE = 'GOOGLE_DRIVE',
+  LOCAL_DEV = 'LOCAL_DEV',
+  EXTERNAL_LINK = 'EXTERNAL_LINK',
+}
+
+/** Источник материала в «Пачке» проекта. */
+export enum InboxSource {
+  MANUAL = 'MANUAL',
+  TELEGRAM = 'TELEGRAM',
+  EMAIL = 'EMAIL',
+}
+
+/** Русские подписи источников материалов. */
+export const INBOX_SOURCE_LABELS: Readonly<Record<InboxSource, string>> = {
+  [InboxSource.MANUAL]: 'Вручную',
+  [InboxSource.TELEGRAM]: 'Telegram',
+  [InboxSource.EMAIL]: 'Почта',
+};
+
+/** Статус материала в «Пачке» проекта. */
+export enum InboxStatus {
+  NEW = 'NEW',
+  FILED = 'FILED',
+  CONVERTED = 'CONVERTED',
+  ARCHIVED = 'ARCHIVED',
+}
+
+/** Русские подписи статусов материалов. */
+export const INBOX_STATUS_LABELS: Readonly<Record<InboxStatus, string>> = {
+  [InboxStatus.NEW]: 'Новый',
+  [InboxStatus.FILED]: 'В материалах',
+  [InboxStatus.CONVERTED]: 'В задаче',
+  [InboxStatus.ARCHIVED]: 'Архив',
+};
