@@ -10,6 +10,7 @@ import { ApiRequestError } from '@/lib/api-client';
 import {
   createExternalLinkAttachment,
   deleteProjectAttachment,
+  deleteProjectFolderAttachments,
   getProjectAttachments,
   uploadProjectAttachment,
 } from './api';
@@ -90,6 +91,25 @@ export function useDeleteAttachment(projectId: string) {
     onError: (error) => {
       toast.error(
         error instanceof ApiRequestError ? error.message : 'Не удалось удалить вложение',
+      );
+    },
+  });
+}
+
+/** Удаление загруженной папки целиком (и в «Хлопушке», и в облачном хранилище). */
+export function useDeleteFolderAttachments(projectId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { folderName: string; taskId?: string; inboxItemId?: string }) =>
+      deleteProjectFolderAttachments(projectId, params),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ['project-attachments', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-inbox', projectId] });
+      toast.success(`Папка «${variables.folderName}» удалена`);
+    },
+    onError: (error) => {
+      toast.error(
+        error instanceof ApiRequestError ? error.message : 'Не удалось удалить папку',
       );
     },
   });

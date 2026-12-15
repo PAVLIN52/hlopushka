@@ -146,6 +146,14 @@ export function deleteProjectAttachment(projectId: string, attachmentId: string)
   return api.delete<void>(`/projects/${projectId}/attachments/${attachmentId}`);
 }
 
+/** Удаление загруженной папки целиком вместе с её файлами в облаке (только руководитель). */
+export function deleteProjectFolderAttachments(
+  projectId: string,
+  params: { folderName: string; taskId?: string; inboxItemId?: string },
+): Promise<void> {
+  return api.delete<void>(`/projects/${projectId}/attachments/folder${buildQuery(params)}`);
+}
+
 /** Открытие resumable-сессии для прямой чанковой загрузки файла в облако проекта. */
 export function initResumableUpload(
   projectId: string,
