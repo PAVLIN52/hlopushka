@@ -605,3 +605,125 @@ classDiagram
     GoogleDriveStorageProvider *-- StorageFolderCacheProxy : использует кэш папок
     LocalDevStorageProvider *-- StorageFolderCacheProxy : использует кэш папок
 ```
+
+---
+
+## 9. Паттерны Strategy (ИИ-анализ) и Adapter (Telegram Bot API) (`backend/src/core/patterns/strategy`, `backend/src/infrastructure/ai`, `backend/src/infrastructure/telegram`)
+
+В инкременте `004-telegram-ai-inbox` реализованы два поведенческо-структурных паттерна (**Принцип V**), полностью изолирующих доменную логику `TelegramService` от внешних API Telegram и Gemini:
+
+- **Strategy (`IAiMessageAnalyzer`)**:
+  - Контракт `IAiMessageAnalyzer` и локальная эвристическая стратегия `FallbackHeuristicAiAnalyzer` расположены в чистом ООП-ядре (`backend/src/core/patterns/strategy/`), не зависят от NestJS, Prisma и сети, и выполняют детерминированное извлечение заголовка, краткого описания, проекта, типа задачи и дедлайна.
+  - Инфраструктурная стратегия `GeminiAiProvider` (`backend/src/infrastructure/ai/`) вызывает Gemini API (`generateContent`), поддерживает настраиваемый прокси через `GEMINI_BASE_URL` (`baseUrl`), передаёт ключ строго в заголовке `x-goog-api-key`, повторяет запрос при `429`/`5xx` и при любой сетевой ошибке или невалидном JSON безопасно деградирует до `FallbackHeuristicAiAnalyzer`.
+  - Выбор активной стратегии выполняется фабрикой DI-токена `AI_MESSAGE_ANALYZER` в `AiInfraModule`.
+- **Adapter (`ITelegramClient`)**:
+  - Интерфейс `ITelegramClient` (`backend/src/infrastructure/telegram/`) скрывает детали HTTP-транспорта Telegram Bot API.
+  - `HttpTelegramClient` работает как со стандартным облачным `https://api.telegram.org`, так и с локальным Bot API Server (`TELEGRAM_API_BASE_URL`, поддержка файлов до 2 ГБ и прямое чтение абсолютного `file_path` с общего тома), поддерживает long polling (`getUpdates`), санитизирует токен бота в логах и освобождает внутренний кэш в `dispose()` (**Принцип IV**).
+  - `NoopTelegramClient` используется при отсутствии `TELEGRAM_BOT_TOKEN` (локальная офлайн-разработка и автотесты): накапливает сообщения, редактирования и callback-ответы в памяти и возвращает детерминированный буфер в `downloadFile()`.
+  - Выбор адаптера выполняется фабрикой DI-токена `TELEGRAM_CLIENT` в `TelegramInfraModule`, который вызывает `dispose()` в `onModuleDestroy()`.
+
+```mermaid
+classDiagram
+    class IAiMessageAnalysisInput {
+        <<interface>>
+        +IAiSourceMessage[] messages
+        +IAiProjectCandidate[] projects
+        +string? projectHint
+    }
+
+    class IAiMessageAnalysisResult {
+        <<interface>>
+        +string title
+        +string summary
+        +string? suggestedProjectId
+        +TaskType suggestedTaskType
+        +Date? suggestedDeadline
+    }
+
+    class IAiMessageAnalyzer {
+        <<interface>>
+        +string providerName
+        +string modelName
+        +analyze(input: IAiMessageAnalysisInput) Promise~IAiMessageAnalysisResult~
+    }
+
+    class FallbackHeuristicAiAnalyzer {
+        +string providerName
+        +string modelName
+        +analyze(input: IAiMessageAnalysisInput) Promise~IAiMessageAnalysisResult~
+    }
+
+    class GeminiAiProvider {
+        <<infrastructure>>
+        -FallbackHeuristicAiAnalyzer fallback
+        -string apiKey
+        -string baseUrl
+        -number timeoutMs
+        +string providerName
+        +string modelName
+        +analyze(input: IAiMessageAnalysisInput) Promise~IAiMessageAnalysisResult~
+        -buildEndpointUrl() string
+        -requestGenerateContent(prompt: string) Promise~string?~
+    }
+
+    class ITelegramClient {
+        <<interface>>
+        +isConfigured() boolean
+        +sendMessage(input: ISendTelegramMessageInput) Promise~MessageRef~
+        +editMessageText(input: IEditTelegramMessageInput) Promise~void~
+        +answerCallbackQuery(callbackQueryId: string, text: string?) Promise~void~
+        +downloadFile(fileId: string) Promise~IDownloadedTelegramFile~
+        +getBotUsername() Promise~string?~
+        +getUpdates(offset: number?, timeoutSeconds: number?, signal: AbortSignal?) Promise~ITelegramUpdate[]~
+        +dispose() void
+    }
+
+    class HttpTelegramClient {
+        <<infrastructure>>
+        -ITelegramConfig telegramConfig
+        -string apiBaseUrl
+        -string? cachedUsername
+        +isConfigured() boolean
+        +sendMessage(input: ISendTelegramMessageInput) Promise~MessageRef~
+        +editMessageText(input: IEditTelegramMessageInput) Promise~void~
+        +answerCallbackQuery(callbackQueryId: string, text: string?) Promise~void~
+        +downloadFile(fileId: string) Promise~IDownloadedTelegramFile~
+        +getBotUsername() Promise~string?~
+        +getUpdates(offset: number?, timeoutSeconds: number?, signal: AbortSignal?) Promise~ITelegramUpdate[]~
+        +dispose() void
+    }
+
+    class NoopTelegramClient {
+        <<infrastructure>>
+        +INoopTelegramSentMessage[] sentMessages
+        +INoopTelegramEditedMessage[] editedMessages
+        +INoopTelegramAnsweredCallback[] answeredCallbacks
+        +isConfigured() boolean
+        +sendMessage(input: ISendTelegramMessageInput) Promise~MessageRef~
+        +editMessageText(input: IEditTelegramMessageInput) Promise~void~
+        +answerCallbackQuery(callbackQueryId: string, text: string?) Promise~void~
+        +downloadFile(fileId: string) Promise~IDownloadedTelegramFile~
+        +getBotUsername() Promise~string?~
+        +getUpdates(offset: number?, timeoutSeconds: number?, signal: AbortSignal?) Promise~ITelegramUpdate[]~
+        +clear() void
+        +dispose() void
+    }
+
+    class TelegramService {
+        <<modules>>
+        -ITelegramClient telegramClient
+        -IAiMessageAnalyzer aiAnalyzer
+        +verifyWebhookSecret(secret: string?) void
+        +handleUpdate(update: ITelegramUpdate) Promise~void~
+    }
+
+    IAiMessageAnalyzer <|.. FallbackHeuristicAiAnalyzer
+    IAiMessageAnalyzer <|.. GeminiAiProvider
+    GeminiAiProvider *-- FallbackHeuristicAiAnalyzer : fallback при сбое
+    IAiMessageAnalyzer ..> IAiMessageAnalysisInput
+    IAiMessageAnalyzer ..> IAiMessageAnalysisResult
+    ITelegramClient <|.. HttpTelegramClient
+    ITelegramClient <|.. NoopTelegramClient
+    TelegramService o--> IAiMessageAnalyzer : анализирует переписку
+    TelegramService o--> ITelegramClient : отправляет и скачивает файлы
+```
