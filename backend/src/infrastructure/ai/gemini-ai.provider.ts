@@ -4,6 +4,7 @@ import { AppLogger } from '@/core/patterns/singleton';
 import {
   buildAiAnalysisPrompt,
   FallbackHeuristicAiAnalyzer,
+  IAiMediaPart,
   IAiMessageAnalysisInput,
   IAiMessageAnalysisResult,
   IAiMessageAnalyzer,
@@ -15,6 +16,7 @@ import { IGeminiConfig } from '@/config/app.config';
 const LOG_CONTEXT = 'GeminiAiProvider';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const REQUEST_TIMEOUT_MS = 15_000;
+const MULTIMODAL_REQUEST_TIMEOUT_MS = 25_000;
 const MAX_RETRY_ATTEMPTS = 1;
 const RETRY_DELAY_MS = 200;
 
@@ -101,7 +103,10 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
    */
   public async analyze(input: IAiMessageAnalysisInput): Promise<IAiMessageAnalysisResult> {
     const fallbackResult = await this.fallback.analyze(input);
-    const rawText = await this.requestGenerateContent(buildAiAnalysisPrompt(input));
+    const rawText = await this.requestGenerateContent(
+      buildAiAnalysisPrompt(input),
+      input.mediaParts,
+    );
 
     if (!rawText) {
       return fallbackResult;
@@ -120,13 +125,28 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
     return `${this.baseUrl}/v1beta/models/${encodeURIComponent(this.modelName)}:generateContent`;
   }
 
-  private async requestGenerateContent(prompt: string): Promise<string | null> {
+  private async requestGenerateContent(
+    prompt: string,
+    mediaParts?: readonly IAiMediaPart[],
+  ): Promise<string | null> {
     const endpoint = this.buildEndpointUrl();
+    const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+    for (const media of mediaParts ?? []) {
+      if (media.mimeType && media.dataBase64) {
+        parts.push({
+          inlineData: {
+            mimeType: media.mimeType,
+            data: media.dataBase64,
+          },
+        });
+      }
+    }
+
     const requestBody = JSON.stringify({
       contents: [
         {
           role: 'user',
-          parts: [{ text: prompt }],
+          parts,
         },
       ],
       generationConfig: {
@@ -134,6 +154,8 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
         temperature: 0.2,
       },
     });
+    const effectiveTimeoutMs =
+      parts.length > 1 ? Math.max(this.timeoutMs, MULTIMODAL_REQUEST_TIMEOUT_MS) : this.timeoutMs;
 
     for (let attempt = 0; attempt <= MAX_RETRY_ATTEMPTS; attempt += 1) {
       try {
@@ -144,7 +166,7 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
             'x-goog-api-key': this.apiKey,
           },
           body: requestBody,
-          signal: AbortSignal.timeout(this.timeoutMs),
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
         });
 
         if (!response.ok) {

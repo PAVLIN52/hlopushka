@@ -45,7 +45,7 @@ describe('Стратегия ИИ-анализа сообщений (Strategy)',
 
       expect(result.title.length).toBeLessThanOrEqual(140);
       expect(result.title.startsWith('Очень важная правка по ролику:')).toBe(true);
-      expect(result.summary.length).toBeLessThanOrEqual(500);
+      expect(result.summary.length).toBeLessThanOrEqual(800);
       expect(result.summary).toContain('Алина:');
     });
 

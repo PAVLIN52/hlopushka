@@ -17,6 +17,7 @@ import {
 import { AccessDeniedException, ErrorCodes, NotFoundException } from '@/core/exceptions';
 import { AppLogger } from '@/core/patterns/singleton';
 import type {
+  IAiMediaPart,
   IAiMessageAnalyzer,
   IAiSourceMessage,
 } from '@/core/patterns/strategy/ai-message-analyzer.interface';
@@ -63,6 +64,19 @@ const DEFAULT_MIME_TYPE = 'application/octet-stream';
 const EXTERNAL_LINK_MIME_TYPE = 'text/uri-list';
 const MAX_FILE_NAME_LENGTH = 255;
 const MAX_MIME_TYPE_LENGTH = 150;
+const MAX_AI_MEDIA_PARTS = 4;
+const MAX_AI_MEDIA_BYTES = 8 * 1024 * 1024;
+const SUPPORTED_AI_MEDIA_MIMES = new Set<string>([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/wav',
+  'audio/x-m4a',
+]);
 const MAX_EXTERNAL_URL_LENGTH = 1000;
 
 const COMMAND_PATTERN = /^\/([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?:\s+([\s\S]*))?$/;
@@ -834,10 +848,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   ): Promise<void> {
     const chatId = BigInt(message.chat.id);
     const projects = await this.repo.findStudioProjects(studioContext.studioId);
+    const mediaParts = await this.collectMediaPartsForAi(collected.files);
     const analysis = await this.ai.analyze({
       messages: collected.messages,
       projects,
       ...(collected.projectHint ? { projectHint: collected.projectHint } : {}),
+      ...(mediaParts.length > 0 ? { mediaParts } : {}),
     });
 
     const suggestedProject = analysis.suggestedProjectId
@@ -881,6 +897,45 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       text: this.formatDraftCard(draft, suggestedProject?.title ?? null, studioContext.role),
       replyMarkup: this.buildDraftKeyboard(draft, suggestedProject?.title ?? null, studioContext.role),
     });
+  }
+
+  /** Загружает до 4 изображений/голосовых (до 8 МБ) для мультимодального разбора в Gemini. */
+  private async collectMediaPartsForAi(
+    files: readonly ITelegramStoredFileDescriptor[],
+  ): Promise<IAiMediaPart[]> {
+    if (!this.telegram.isConfigured() || this.ai.providerName !== 'gemini' || files.length === 0) {
+      return [];
+    }
+
+    const candidates = files
+      .filter((file) => {
+        const mime = file.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+        const withinLimit = file.fileSize <= 0 || file.fileSize <= MAX_AI_MEDIA_BYTES;
+        return SUPPORTED_AI_MEDIA_MIMES.has(mime) && withinLimit;
+      })
+      .slice(0, MAX_AI_MEDIA_PARTS);
+
+    const parts: IAiMediaPart[] = [];
+    for (const file of candidates) {
+      try {
+        const downloaded = await this.telegram.downloadFile(file.fileId);
+        if (downloaded.sizeBytes > 0 && downloaded.sizeBytes <= MAX_AI_MEDIA_BYTES) {
+          parts.push({
+            mimeType: file.mimeType.split(';')[0]?.trim().toLowerCase() || 'image/jpeg',
+            dataBase64: downloaded.buffer.toString('base64'),
+            fileName: file.fileName,
+          });
+        }
+      } catch (error: unknown) {
+        this.logger.warn(
+          `Не удалось скачать вложение ${file.fileName} для мультимодального ИИ-анализа: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          LOG_CONTEXT,
+        );
+      }
+    }
+    return parts;
   }
 
   /** Определяет студию и роль отправителя для группового или личного сообщения. */
