@@ -151,7 +151,7 @@ export default function ProjectMaterialsPage() {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-lg font-semibold tracking-tight">
-              Материалы проекта («Пачка»)
+              Материалы проекта
             </h2>
             <p className="text-sm text-muted-foreground">
               Брифы, правки, референсы и рабочие файлы, которые можно превратить в задачи на доске.
@@ -251,7 +251,7 @@ export default function ProjectMaterialsPage() {
               <p className="text-sm font-medium">Материалов пока нет</p>
               <p className="text-sm text-muted-foreground">
                 {statusFilter === 'ALL'
-                  ? 'Добавьте бриф, заметку, ссылку или файл в «Пачку» проекта.'
+                  ? 'Добавьте бриф, заметку, ссылку или файл в материалы проекта.'
                   : 'В выбранном статусе нет материалов. Попробуйте переключить фильтр.'}
               </p>
             </div>

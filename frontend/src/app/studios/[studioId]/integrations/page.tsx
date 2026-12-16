@@ -227,7 +227,7 @@ export default function StudioIntegrationsPage() {
                 <CardTitle>Google Диск</CardTitle>
               </div>
               <CardDescription>
-                Хранение рабочих файлов проектов, материалов «Пачки» и вложений задач в облаке студии.
+                Хранение рабочих файлов проектов, материалов и вложений задач в облаке студии.
               </CardDescription>
               <CardAction>
                 {isGoogleConnected ? (
