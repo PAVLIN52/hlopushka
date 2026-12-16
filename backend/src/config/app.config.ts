@@ -132,7 +132,7 @@ function parseTelegramConfig(env: NodeJS.ProcessEnv, fallbackSecret: string): IT
 
 /** Разбирает необязательную конфигурацию Gemini API; при пустом ключе возвращает `null`. */
 function parseGeminiConfig(env: NodeJS.ProcessEnv): IGeminiConfig | null {
-  const apiKey = env.GEMINI_API_KEY?.trim();
+  const apiKey = env.GEMINI_API_KEY?.trim() || env.GEMINI_API_AI_STUDIO?.trim();
   if (!apiKey) return null;
 
   const model = env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
