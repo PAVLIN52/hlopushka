@@ -12,7 +12,12 @@ import {
   TaskType,
 } from '@hlopushka/shared';
 
-import { AccessDeniedException, ErrorCodes, NotFoundException } from '@/core/exceptions';
+import {
+  AccessDeniedException,
+  ConflictException,
+  ErrorCodes,
+  NotFoundException,
+} from '@/core/exceptions';
 import type { IStorageFolderMeta } from '@/core/patterns/proxy';
 import type {
   IAiMessageAnalysisInput,
@@ -21,6 +26,7 @@ import type {
 } from '@/core/patterns/strategy/ai-message-analyzer.interface';
 
 import type { AppConfig } from '@/config/app.config';
+import type { PrismaService } from '@/infrastructure/prisma/prisma.service';
 import type {
   IEnsureProjectFolderInput,
   IStorageCredentials,
@@ -33,9 +39,11 @@ import type {
   IEditTelegramMessageInput,
   ISendTelegramMessageInput,
   ITelegramClient,
+  ITelegramDownloadFileOptions,
   ITelegramUpdate,
 } from '@/infrastructure/telegram/telegram-client.interface';
 
+import type { AiService } from '@/modules/ai/ai.service';
 import type {
   AttachmentRecord,
   AttachmentsRepository,
@@ -187,7 +195,11 @@ class FakeTelegramRepository {
   ): Promise<IUserTelegramProfile> {
     for (const [id, user] of this.users.entries()) {
       if (user.telegramUserId === telegramUserId && id !== userId) {
-        this.users.set(id, { ...user, telegramUserId: null, telegramUsername: null });
+        throw new ConflictException(
+          'Этот Telegram-аккаунт уже привязан к другому профилю Хлопушки. Сначала отвяжите его в настройках старого аккаунта.',
+          telegramUserId.toString(),
+          ErrorCodes.MEMBER_ALREADY_EXISTS,
+        );
       }
     }
     const current = this.users.get(userId);
@@ -209,6 +221,15 @@ class FakeTelegramRepository {
       throw new NotFoundException('Пользователь не найден', userId, ErrorCodes.USER_NOT_FOUND);
     }
     this.users.set(userId, { ...current, telegramUserId: null, telegramUsername: null });
+    for (const [code, record] of this.linkCodes.entries()) {
+      if (
+        record.userId === userId &&
+        record.kind === TelegramLinkKind.USER &&
+        record.consumedAt === null
+      ) {
+        this.linkCodes.set(code, { ...record, consumedAt: new Date() });
+      }
+    }
   }
 
   public async setUserNotifications(
@@ -227,6 +248,22 @@ class FakeTelegramRepository {
   public async createLinkCode(
     input: ICreateTelegramLinkCodeInput,
   ): Promise<ITelegramLinkCodeRecord> {
+    const now = new Date();
+    const studioId = input.studioId ?? null;
+    for (const [code, existing] of this.linkCodes.entries()) {
+      if (existing.expiresAt <= now) {
+        this.linkCodes.delete(code);
+        continue;
+      }
+      if (
+        existing.userId === input.userId &&
+        existing.kind === input.kind &&
+        existing.studioId === studioId &&
+        existing.consumedAt === null
+      ) {
+        this.linkCodes.set(code, { ...existing, consumedAt: now });
+      }
+    }
     this.seq += 1;
     const code = `CODE${String(this.seq).padStart(8, '0')}`;
     const record: ITelegramLinkCodeRecord = {
@@ -234,7 +271,7 @@ class FakeTelegramRepository {
       code,
       kind: input.kind,
       userId: input.userId,
-      studioId: input.studioId ?? null,
+      studioId,
       expiresAt: input.expiresAt,
       consumedAt: null,
       createdAt: NOW,
@@ -280,6 +317,13 @@ class FakeTelegramRepository {
     input: IUpsertStudioChatLinkInput,
   ): Promise<ITelegramChatLinkRecord> {
     const existing = await this.findChatByTelegramChatId(input.chatId);
+    if (existing && existing.studioId !== input.studioId) {
+      throw new ConflictException(
+        'Этот чат уже привязан к другой студии. Сначала отвяжите его в настройках прежней студии.',
+        input.chatId.toString(),
+        ErrorCodes.STUDIO_ACCESS_DENIED,
+      );
+    }
     const linker = this.users.get(input.linkedById);
     const id = existing?.id ?? `chat-link-${++this.seq}`;
     const record: ITelegramChatLinkRecord = {
@@ -305,6 +349,16 @@ class FakeTelegramRepository {
       );
     }
     this.chats.delete(chatLinkId);
+    for (let i = this.buffer.length - 1; i >= 0; i -= 1) {
+      if (this.buffer[i]?.chatId === existing.chatId) {
+        this.buffer.splice(i, 1);
+      }
+    }
+    for (const [draftId, draft] of this.drafts.entries()) {
+      if (draft.studioId === studioId && draft.chatId === existing.chatId) {
+        this.drafts.delete(draftId);
+      }
+    }
   }
 
   public async findUserStudioRole(studioId: string, userId: string): Promise<StudioRole | null> {
@@ -319,6 +373,21 @@ class FakeTelegramRepository {
   public async findStudioProjects(studioId: string): Promise<IStudioProjectSummary[]> {
     return [...this.projects.values()]
       .filter((project) => project.studioId === studioId)
+      .map(({ id, title }) => ({ id, title }));
+  }
+
+  public async findAccessibleStudioProjects(
+    studioId: string,
+    userId: string,
+    role: StudioRole,
+  ): Promise<IStudioProjectSummary[]> {
+    return [...this.projects.values()]
+      .filter((project) => {
+        if (project.studioId !== studioId) return false;
+        if (role === StudioRole.HEAD) return true;
+        const members = this.projectMembers.get(project.id) ?? [];
+        return members.some((member) => member.userId === userId);
+      })
       .map(({ id, title }) => ({ id, title }));
   }
 
@@ -412,6 +481,10 @@ class FakeTelegramRepository {
     return updated;
   }
 
+  public async claimDraftById(draftId: string): Promise<boolean> {
+    return this.drafts.delete(draftId);
+  }
+
   public async deleteDraft(draftId: string): Promise<void> {
     this.drafts.delete(draftId);
   }
@@ -424,8 +497,13 @@ class FakeTelegramClient implements ITelegramClient {
   public readonly editedMessages: IEditTelegramMessageInput[] = [];
   public readonly callbackAnswers: Array<{ id: string; text?: string }> = [];
   public readonly downloadedFileIds: string[] = [];
+  public readonly downloadCalls: Array<{
+    fileId: string;
+    options?: ITelegramDownloadFileOptions;
+  }> = [];
   public readonly filePayloads = new Map<string, Buffer>();
   public readonly pollingSignals: AbortSignal[] = [];
+  public sendMessageDelayMs = 0;
   private msgSeq = 100;
 
   public isConfigured(): boolean {
@@ -433,6 +511,9 @@ class FakeTelegramClient implements ITelegramClient {
   }
 
   public async sendMessage(input: ISendTelegramMessageInput): Promise<{ messageId: number }> {
+    if (this.sendMessageDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, this.sendMessageDelayMs));
+    }
     this.sentMessages.push(input);
     this.msgSeq += 1;
     return { messageId: this.msgSeq };
@@ -446,8 +527,12 @@ class FakeTelegramClient implements ITelegramClient {
     this.callbackAnswers.push({ id: callbackQueryId, text });
   }
 
-  public async downloadFile(fileId: string): Promise<IDownloadedTelegramFile> {
+  public async downloadFile(
+    fileId: string,
+    options?: ITelegramDownloadFileOptions,
+  ): Promise<IDownloadedTelegramFile> {
     this.downloadedFileIds.push(fileId);
+    this.downloadCalls.push({ fileId, ...(options ? { options } : {}) });
     const buffer = this.filePayloads.get(fileId) ?? Buffer.from('fake-file-bytes');
     return { buffer, sizeBytes: buffer.length };
   }
@@ -494,6 +579,17 @@ class FakeAiAnalyzer implements IAiMessageAnalyzer {
   public async analyze(input: IAiMessageAnalysisInput): Promise<IAiMessageAnalysisResult> {
     this.calls.push(input);
     return this.nextResult;
+  }
+}
+
+class FakeAiService {
+  public readonly resolvedForStudios: string[] = [];
+
+  constructor(private readonly analyzer: IAiMessageAnalyzer) {}
+
+  public async resolveAnalyzerForStudio(studioId: string): Promise<IAiMessageAnalyzer> {
+    this.resolvedForStudios.push(studioId);
+    return this.analyzer;
   }
 }
 
@@ -679,6 +775,8 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       pollingEnabled: false,
     },
     gemini: null,
+    geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+    geminiAllowServerFallback: false,
     smtp: null,
     isProduction: false,
     ...overrides,
@@ -689,6 +787,7 @@ describe('TelegramService', () => {
   let repo: FakeTelegramRepository;
   let telegram: FakeTelegramClient;
   let ai: FakeAiAnalyzer;
+  let aiService: FakeAiService;
   let inboxRepo: FakeInboxRepository;
   let inboxService: FakeInboxService;
   let attachmentsRepo: FakeAttachmentsRepository;
@@ -699,7 +798,7 @@ describe('TelegramService', () => {
     new TelegramService(
       repo as unknown as TelegramRepository,
       telegram,
-      ai,
+      aiService as unknown as AiService,
       inboxRepo as unknown as InboxRepository,
       inboxService as unknown as InboxService,
       attachmentsRepo as unknown as AttachmentsRepository,
@@ -711,6 +810,7 @@ describe('TelegramService', () => {
     repo = new FakeTelegramRepository();
     telegram = new FakeTelegramClient();
     ai = new FakeAiAnalyzer();
+    aiService = new FakeAiService(ai);
     inboxRepo = new FakeInboxRepository();
     inboxService = new FakeInboxService();
     attachmentsRepo = new FakeAttachmentsRepository();
@@ -728,11 +828,27 @@ describe('TelegramService', () => {
       expect(() => service.verifyWebhookSecret(WEBHOOK_SECRET)).not.toThrow();
     });
 
-    it('использует encryptionKey как fallback, если config.telegram === null', () => {
-      const cfg = makeConfig({ telegram: null });
-      const svc = createService(cfg);
-      expect(() => svc.verifyWebhookSecret(cfg.encryptionKey)).not.toThrow();
-      expect(() => svc.verifyWebhookSecret('wrong-secret')).toThrow(AccessDeniedException);
+    it('НИКОГДА не использует encryptionKey как fallback при config.telegram === null или пустом webhookSecret', () => {
+      const nullTelegramCfg = makeConfig({ telegram: null });
+      const svcNull = createService(nullTelegramCfg);
+      expect(() => svcNull.verifyWebhookSecret(nullTelegramCfg.encryptionKey)).toThrow(
+        AccessDeniedException,
+      );
+      expect(() => svcNull.verifyWebhookSecret(WEBHOOK_SECRET)).toThrow(AccessDeniedException);
+
+      const emptySecretCfg = makeConfig({
+        telegram: {
+          botToken: '123456:TEST_TOKEN',
+          botUsername: 'hlopushka_bot',
+          webhookSecret: '',
+          apiBaseUrl: 'https://api.telegram.org',
+          pollingEnabled: false,
+        },
+      });
+      const svcEmpty = createService(emptySecretCfg);
+      expect(() => svcEmpty.verifyWebhookSecret(emptySecretCfg.encryptionKey)).toThrow(
+        AccessDeniedException,
+      );
     });
 
     it.each([undefined, '', '   ', 'wrong-secret', `${WEBHOOK_SECRET}x`])(
@@ -838,6 +954,44 @@ describe('TelegramService', () => {
       expect(telegram.sentMessages).toHaveLength(1);
       expect(telegram.sentMessages[0]?.text).toContain('недействителен или истёк');
     });
+
+    it('отклоняет /start <code> в групповом чате и не сжигает одноразовый код (#35)', async () => {
+      const codeDto = await service.createUserLinkCode(MEMBER_UNLINKED_ID);
+
+      await service.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 13,
+          from: { id: 7777, first_name: 'Гриша' },
+          chat: { id: GROUP_CHAT_ID, type: 'supergroup', title: 'Общий чат' },
+          text: `/start ${codeDto.code}`,
+        },
+      });
+
+      expect(telegram.sentMessages[0]?.text).toContain('личном чате');
+      expect((await repo.findUserTelegram(MEMBER_UNLINKED_ID))?.telegramUserId).toBeNull();
+      expect(await repo.findValidLinkCode(codeDto.code, TelegramLinkKind.USER)).not.toBeNull();
+    });
+
+    it('не позволяет угнать Telegram-аккаунт, уже привязанный к другому пользователю (#35)', async () => {
+      const codeDto = await service.createUserLinkCode(MEMBER_UNLINKED_ID);
+
+      await service.handleUpdate({
+        update_id: 5,
+        message: {
+          message_id: 14,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          text: `/start ${codeDto.code}`,
+        },
+      });
+
+      expect(telegram.sentMessages[0]?.text).toContain(
+        'уже привязан к другому профилю Хлопушки',
+      );
+      expect((await repo.findUserTelegram(HEAD_ID))?.telegramUserId).toBe(BigInt(HEAD_TG_ID));
+      expect((await repo.findUserTelegram(MEMBER_UNLINKED_ID))?.telegramUserId).toBeNull();
+    });
   });
 
   describe('/link <code> (привязка группового чата студии)', () => {
@@ -874,6 +1028,34 @@ describe('TelegramService', () => {
       expect(chatLink?.studioId).toBe(STUDIO_ID);
       expect(chatLink?.title).toBe('Артленд Продакшн');
       expect(telegram.sentMessages[1]?.text).toContain('Чат привязан к студии');
+    });
+
+    it('блокирует межстудийный перехват уже привязанного группового чата (#4/#36)', async () => {
+      const OTHER_STUDIO_ID = '99999999-9999-4999-8999-999999999999';
+      repo.studioRoles.set(`${OTHER_STUDIO_ID}:${HEAD_ID}`, StudioRole.HEAD);
+
+      await repo.upsertStudioChatLink({
+        studioId: STUDIO_ID,
+        chatId: BigInt(GROUP_CHAT_ID),
+        title: 'Чат Студии 1',
+        linkedById: HEAD_ID,
+      });
+
+      const otherCode = await service.createStudioChatLinkCode(OTHER_STUDIO_ID, HEAD_ID);
+
+      await service.handleUpdate({
+        update_id: 12,
+        message: {
+          message_id: 22,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: GROUP_CHAT_ID, type: 'supergroup', title: 'Попытка перехвата' },
+          text: `/link ${otherCode.code}`,
+        },
+      });
+
+      expect(telegram.sentMessages[0]?.text).toContain('уже привязан к другой студии');
+      const currentLink = await repo.findChatByTelegramChatId(BigInt(GROUP_CHAT_ID));
+      expect(currentLink?.studioId).toBe(STUDIO_ID);
     });
   });
 
@@ -1171,6 +1353,15 @@ describe('TelegramService', () => {
   });
 
   describe('inline-кнопки (callback_query)', () => {
+    beforeEach(async () => {
+      await repo.upsertStudioChatLink({
+        studioId: STUDIO_ID,
+        chatId: BigInt(GROUP_CHAT_ID),
+        title: 'Рабочий чат',
+        linkedById: HEAD_ID,
+      });
+    });
+
     const seedDraft = async (overrides: Partial<ICreateTelegramDraftInput> = {}): Promise<string> => {
       const draft = await repo.createDraft({
         studioId: STUDIO_ID,
@@ -1427,6 +1618,426 @@ describe('TelegramService', () => {
         id: 'cb-cancel-1',
         text: 'Черновик отменён',
       });
+    });
+
+    it('блокирует callback группового черновика после отвязки чата от студии (#34/#78)', async () => {
+      const draftId = await seedDraft({ files: [] });
+      const linked = await repo.findChatByTelegramChatId(BigInt(GROUP_CHAT_ID));
+      expect(linked).not.toBeNull();
+      // Удаляем только саму привязку чата (имитируем гонку или старую кнопку).
+      repo.chats.delete(linked!.id);
+
+      await service.handleUpdate({
+        update_id: 48,
+        callback_query: {
+          id: 'cb-unlinked',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 207, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:save:${draftId}`,
+        },
+      });
+
+      expect(inboxRepo.createdItems).toHaveLength(0);
+      expect(telegram.callbackAnswers[0]).toEqual({
+        id: 'cb-unlinked',
+        text: 'Этот чат больше не привязан к студии',
+      });
+    });
+
+    it('соблюдает project-level RBAC для MEMBER в ИИ-разборе, выборе проекта и коммите (#37/#39)', async () => {
+      // MEMBER состоит в PROJECT_1, но НЕ состоит в PROJECT_2.
+      // 1. В ИИ-анализ для MEMBER передаются только доступные ему проекты.
+      await service.handleUpdate({
+        update_id: 49,
+        message: {
+          message_id: 70,
+          from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+          chat: { id: GROUP_CHAT_ID, type: 'supergroup', title: 'Рабочий чат' },
+          text: '/add Нужен монтаж ролика',
+        },
+      });
+      expect(ai.calls[0]?.projects.map((p) => p.id)).toEqual([PROJECT_1]);
+
+      // 2. В tg:pick MEMBER видит только PROJECT_1.
+      const draftId = await seedDraft({ suggestedProjectId: PROJECT_2, files: [] });
+      await service.handleUpdate({
+        update_id: 50,
+        callback_query: {
+          id: 'cb-member-pick',
+          from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+          message: { message_id: 208, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:pick:${draftId}`,
+        },
+      });
+      const pickerButtons =
+        telegram.editedMessages[0]?.replyMarkup?.inline_keyboard
+          .flat()
+          .map((btn) => btn.callback_data) ?? [];
+      expect(pickerButtons).toContain(`tg:p:${draftId}:${PROJECT_1.slice(0, 8)}`);
+      expect(pickerButtons).not.toContain(`tg:p:${draftId}:${PROJECT_2.slice(0, 8)}`);
+
+      // 3. Попытка выбрать PROJECT_2 напрямую по callback_data отклоняется.
+      await service.handleUpdate({
+        update_id: 51,
+        callback_query: {
+          id: 'cb-member-select-p2',
+          from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+          message: { message_id: 208, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:p:${draftId}:${PROJECT_2.slice(0, 8)}`,
+        },
+      });
+      expect(telegram.callbackAnswers[1]?.text).toContain('не найден или недоступен');
+
+      // 4. Попытка закоммитить черновик, указывающий на PROJECT_2, отклоняется и не сжигает черновик.
+      await service.handleUpdate({
+        update_id: 52,
+        callback_query: {
+          id: 'cb-member-commit-p2',
+          from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+          message: { message_id: 208, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:save:${draftId}`,
+        },
+      });
+      expect(inboxRepo.createdItems).toHaveLength(0);
+      expect(repo.drafts.has(draftId)).toBe(true);
+      expect(telegram.callbackAnswers[2]?.text).toContain('нет доступа к выбранному проекту');
+    });
+
+    it('атомарно забирает черновик при коммите и предотвращает двойное создание материала (#80)', async () => {
+      const draftId = await seedDraft({ files: [] });
+
+      // Имитируем параллельный двойной клик: оба читают черновик, но claimDraftById вернёт true лишь одному.
+      const foundDraft = await repo.findDraftById(draftId);
+      jest.spyOn(repo, 'findDraftById').mockResolvedValue(foundDraft);
+
+      await Promise.all([
+        service.handleUpdate({
+          update_id: 53,
+          callback_query: {
+            id: 'cb-race-1',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 209, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:save:${draftId}`,
+          },
+        }),
+        service.handleUpdate({
+          update_id: 54,
+          callback_query: {
+            id: 'cb-race-2',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 209, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:save:${draftId}`,
+          },
+        }),
+      ]);
+
+      expect(inboxRepo.createdItems).toHaveLength(1);
+      expect(telegram.callbackAnswers.map((a) => a.text)).toContain('Черновик уже обработан');
+    });
+
+    it('передаёт maxBytes при загрузке медиа для ИИ (даже если fileSize === 0) и при перекладке в хранилище (#17/#38/#40)', async () => {
+      // 1. Для ИИ (провайдер gemini) с fileSize === 0 всё равно передаёт maxBytes = 8 MiB.
+      const geminiStub: IAiMessageAnalyzer = {
+        providerName: 'gemini',
+        modelName: 'gemini-3.5-flash-lite',
+        analyze: async () => ai.nextResult,
+      };
+      aiService = new FakeAiService(geminiStub);
+      const limitedConfig = makeConfig({ storageMaxUploadBytes: 512 });
+      service = createService(limitedConfig);
+      service.setPrivateBatchDebounceMs(0);
+
+      telegram.filePayloads.set('img-unknown-size', Buffer.alloc(128, 1));
+      await service.handleUpdate({
+        update_id: 55,
+        message: {
+          message_id: 75,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          caption: 'Скрин с правками',
+          photo: [{ file_id: 'img-unknown-size', width: 800, height: 600 }],
+        },
+      });
+      expect(telegram.downloadCalls[0]).toEqual({
+        fileId: 'img-unknown-size',
+        options: { maxBytes: 8 * 1024 * 1024 },
+      });
+
+      // 2. В transferSingleFile файл с fileSize > storageMaxUploadBytes отклоняется без скачивания,
+      //    а файл в пределах лимита скачивается с { maxBytes: storageMaxUploadBytes }.
+      telegram.downloadCalls.length = 0;
+      const draftId = await seedDraft({
+        files: [
+          {
+            fileId: 'too-big-file',
+            fileName: 'huge.mov',
+            mimeType: 'video/mp4',
+            fileSize: 1024,
+          },
+          {
+            fileId: 'ok-file',
+            fileName: 'small.png',
+            mimeType: 'image/png',
+            fileSize: 100,
+          },
+        ],
+      });
+      telegram.filePayloads.set('ok-file', Buffer.alloc(100, 2));
+
+      await service.handleUpdate({
+        update_id: 56,
+        callback_query: {
+          id: 'cb-size-limit',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 211, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:save:${draftId}`,
+        },
+      });
+
+      expect(telegram.downloadCalls).toEqual([
+        { fileId: 'ok-file', options: { maxBytes: 512 } },
+      ]);
+      expect(storage.provider.uploadedFiles).toHaveLength(1);
+      expect(storage.provider.uploadedFiles[0]?.fileName).toBe('small.png');
+    });
+
+    it('ограничивает частоту ИИ-разборов (15/мин на пользователя) без вызова анализатора (#41)', async () => {
+      for (let i = 1; i <= 15; i += 1) {
+        await service.handleUpdate({
+          update_id: 100 + i,
+          message: {
+            message_id: 300 + i,
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            chat: { id: HEAD_TG_ID, type: 'private' },
+            text: `Материал #${i}`,
+          },
+        });
+      }
+      expect(ai.calls).toHaveLength(15);
+
+      await service.handleUpdate({
+        update_id: 120,
+        message: {
+          message_id: 320,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          text: 'Материал #16 (должен быть ограничен)',
+        },
+      });
+
+      expect(ai.calls).toHaveLength(15);
+      expect(telegram.sentMessages.at(-1)?.text).toContain('Слишком много запросов');
+    });
+
+    it('отправляет уведомления асинхронно (не блокируя callback) и ограничивает частоту рассылки (#42)', async () => {
+      telegram.sendMessageDelayMs = 40;
+      const draftId = await seedDraft({ files: [] });
+
+      const startedAt = Date.now();
+      await service.handleUpdate({
+        update_id: 130,
+        callback_query: {
+          id: 'cb-async-notify',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 220, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:notify:${draftId}`,
+        },
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      // Обработчик завершился немедленно, не ожидая задержку 40 мс в sendMessage.
+      expect(elapsedMs).toBeLessThan(35);
+      expect(telegram.sentMessages).toHaveLength(0);
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      expect(telegram.sentMessages).toHaveLength(1);
+      expect(telegram.sentMessages[0]?.chatId).toBe(BigInt(MEMBER_TG_ID));
+
+      // Проверяем per-actor rate limit (максимум 5 рассылок в минуту на отправителя).
+      telegram.sendMessageDelayMs = 0;
+      for (let i = 0; i < 4; i += 1) {
+        const nextDraft = await seedDraft({ files: [] });
+        await service.handleUpdate({
+          update_id: 131 + i,
+          callback_query: {
+            id: `cb-rl-${i}`,
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 221 + i, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:notify:${nextDraft}`,
+          },
+        });
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(telegram.sentMessages).toHaveLength(5);
+
+      // 6-я рассылка за минуту подавляется, но материал всё равно сохраняется.
+      const sixthDraft = await seedDraft({ files: [] });
+      await service.handleUpdate({
+        update_id: 140,
+        callback_query: {
+          id: 'cb-rl-6',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 230, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:notify:${sixthDraft}`,
+        },
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(telegram.sentMessages).toHaveLength(5);
+      expect(telegram.editedMessages.at(-1)?.text).toContain('Уведомлено участников: 0');
+    });
+  });
+
+  describe('TelegramRepository (Prisma-транзакции и RBAC)', () => {
+    it('выполняет deleteStudioChatLink в транзакции с очисткой буфера и черновиков (#34)', async () => {
+      const tx = {
+        telegramChatLink: {
+          findFirst: jest.fn().mockResolvedValue({ id: 'link-1', chatId: BigInt(GROUP_CHAT_ID) }),
+          delete: jest.fn().mockResolvedValue(undefined),
+        },
+        telegramMessageBuffer: {
+          deleteMany: jest.fn().mockResolvedValue({ count: 5 }),
+        },
+        telegramPendingDraft: {
+          deleteMany: jest.fn().mockResolvedValue({ count: 2 }),
+        },
+      };
+      const prismaMock = {
+        $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+      } as unknown as PrismaService;
+
+      const repository = new TelegramRepository(prismaMock);
+      await repository.deleteStudioChatLink(STUDIO_ID, 'link-1');
+
+      expect(tx.telegramChatLink.delete).toHaveBeenCalledWith({ where: { id: 'link-1' } });
+      expect(tx.telegramMessageBuffer.deleteMany).toHaveBeenCalledWith({
+        where: { chatId: BigInt(GROUP_CHAT_ID) },
+      });
+      expect(tx.telegramPendingDraft.deleteMany).toHaveBeenCalledWith({
+        where: { studioId: STUDIO_ID, chatId: BigInt(GROUP_CHAT_ID) },
+      });
+    });
+
+    it('запрещает перехват чата другой студией в upsertStudioChatLink и чужого Telegram в linkUserTelegram (#4/#35)', async () => {
+      const tx = {
+        telegramChatLink: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'link-1', studioId: 'other-studio' }),
+          update: jest.fn(),
+          create: jest.fn(),
+        },
+        user: {
+          findUnique: jest.fn().mockResolvedValue({ id: 'other-user' }),
+          update: jest.fn(),
+        },
+      };
+      const prismaMock = {
+        $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+      } as unknown as PrismaService;
+
+      const repository = new TelegramRepository(prismaMock);
+
+      await expect(
+        repository.upsertStudioChatLink({
+          studioId: STUDIO_ID,
+          chatId: BigInt(GROUP_CHAT_ID),
+          title: 'Чат',
+          linkedById: HEAD_ID,
+        }),
+      ).rejects.toThrow(ConflictException);
+      expect(tx.telegramChatLink.update).not.toHaveBeenCalled();
+
+      await expect(
+        repository.linkUserTelegram(HEAD_ID, BigInt(HEAD_TG_ID), 'anya'),
+      ).rejects.toThrow(ConflictException);
+      expect(tx.user.update).not.toHaveBeenCalled();
+    });
+
+    it('фильтрует проекты по ProjectMember для MEMBER, ограничивает уведомления take: 50 и атомарно забирает черновик (#37/#42/#80)', async () => {
+      const findManyProjects = jest.fn().mockResolvedValue([{ id: PROJECT_1, title: 'Артленд' }]);
+      const findManyMembers = jest.fn().mockResolvedValue([]);
+      const deleteManyDrafts = jest.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
+      const prismaMock = {
+        project: { findMany: findManyProjects },
+        projectMember: { findMany: findManyMembers },
+        telegramPendingDraft: { deleteMany: deleteManyDrafts },
+      } as unknown as PrismaService;
+
+      const repository = new TelegramRepository(prismaMock);
+
+      await repository.findAccessibleStudioProjects(STUDIO_ID, MEMBER_ID, StudioRole.MEMBER);
+      expect(findManyProjects).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { studioId: STUDIO_ID, members: { some: { userId: MEMBER_ID } } },
+        }),
+      );
+
+      await repository.findAccessibleStudioProjects(STUDIO_ID, HEAD_ID, StudioRole.HEAD);
+      expect(findManyProjects).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { studioId: STUDIO_ID },
+        }),
+      );
+
+      await repository.findProjectMembersWithTelegram(PROJECT_1);
+      expect(findManyMembers).toHaveBeenCalledWith(expect.objectContaining({ take: 50 }));
+
+      expect(await repository.claimDraftById('draft-1')).toBe(true);
+      expect(await repository.claimDraftById('draft-1')).toBe(false);
+    });
+
+    it('очищает истёкшие и аннулирует старые коды при createLinkCode и unlinkUserTelegram (#77/#79)', async () => {
+      const tx = {
+        telegramLinkCode: {
+          deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+          create: jest.fn().mockResolvedValue({
+            id: 'code-1',
+            code: 'AABBCCDDEEFF',
+            kind: TelegramLinkKind.USER,
+            userId: HEAD_ID,
+            studioId: null,
+            expiresAt: NOW,
+            consumedAt: null,
+            createdAt: NOW,
+          }),
+        },
+        user: {
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+      };
+      const prismaMock = {
+        $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+      } as unknown as PrismaService;
+
+      const repository = new TelegramRepository(prismaMock);
+
+      await repository.createLinkCode({
+        kind: TelegramLinkKind.USER,
+        userId: HEAD_ID,
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      expect(tx.telegramLinkCode.deleteMany).toHaveBeenCalledTimes(1);
+      expect(tx.telegramLinkCode.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            userId: HEAD_ID,
+            kind: TelegramLinkKind.USER,
+            studioId: null,
+            consumedAt: null,
+          },
+        }),
+      );
+
+      tx.telegramLinkCode.updateMany.mockClear();
+      await repository.unlinkUserTelegram(HEAD_ID);
+      expect(tx.telegramLinkCode.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            userId: HEAD_ID,
+            kind: TelegramLinkKind.USER,
+            consumedAt: null,
+          },
+        }),
+      );
     });
   });
 

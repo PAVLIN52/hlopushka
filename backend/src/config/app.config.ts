@@ -1,3 +1,5 @@
+import { hkdfSync } from 'node:crypto';
+
 import { ErrorCodes, ValidationException } from '@/core/exceptions';
 
 /** Настройки SMTP-сервера для отправки календарных приглашений. */
@@ -21,9 +23,10 @@ export interface IGoogleDriveConfig {
 export interface ITelegramConfig {
   botToken: string;
   botUsername: string | null;
-  webhookSecret: string;
+  webhookSecret: string | null;
   apiBaseUrl: string;
   pollingEnabled: boolean;
+  localDataDir?: string | null;
 }
 
 /** Настройки Gemini API (включая проксируемый `baseUrl` для обхода геоблока). */
@@ -47,11 +50,19 @@ export interface AppConfig {
   googleDrive: IGoogleDriveConfig | null;
   telegram: ITelegramConfig | null;
   gemini: IGeminiConfig | null;
+  /** Базовый URL Gemini API (используется и для BYOK-ключей студий, например через прокси из РБ). */
+  geminiBaseUrl: string;
+  /** Разрешить ли студиям без собственного ключа использовать серверный `GEMINI_API_KEY`. */
+  geminiAllowServerFallback: boolean;
   smtp: ISmtpConfig | null;
   isProduction: boolean;
 }
 
 const MIN_SECRET_LENGTH = 32;
+const MIN_TELEGRAM_WEBHOOK_SECRET_LENGTH = 16;
+const ENCRYPTION_KEY_HKDF_SALT = 'hlopushka-encryption-key-v1';
+const ENCRYPTION_KEY_HKDF_INFO = 'token-cipher';
+const ENCRYPTION_KEY_BYTES = 32;
 const DEFAULT_PORT = 4000;
 const DEFAULT_SMTP_PORT = 587;
 const DEFAULT_SMTP_FROM = 'Хлопушка <noreply@hlopushka.local>';
@@ -109,17 +120,34 @@ function parseStorageMaxResumableUploadBytes(env: NodeJS.ProcessEnv): number {
 }
 
 /** Разбирает необязательную конфигурацию Telegram-бота; при пустом токене возвращает `null`. */
-function parseTelegramConfig(env: NodeJS.ProcessEnv, fallbackSecret: string): ITelegramConfig | null {
+function parseTelegramConfig(
+  env: NodeJS.ProcessEnv,
+  isProduction: boolean,
+): ITelegramConfig | null {
   const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
   if (!botToken) return null;
 
   const rawUsername = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') ?? '';
-  const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || fallbackSecret;
+  const webhookSecret = env.TELEGRAM_WEBHOOK_SECRET?.trim() || null;
+  if (
+    webhookSecret &&
+    isProduction &&
+    webhookSecret.length < MIN_TELEGRAM_WEBHOOK_SECRET_LENGTH
+  ) {
+    throw new ValidationException(
+      `TELEGRAM_WEBHOOK_SECRET должен быть не короче ${MIN_TELEGRAM_WEBHOOK_SECRET_LENGTH} символов`,
+      'TELEGRAM_WEBHOOK_SECRET',
+      ErrorCodes.VALIDATION,
+    );
+  }
+
   const apiBaseUrl = (env.TELEGRAM_API_BASE_URL?.trim() || DEFAULT_TELEGRAM_API_BASE_URL).replace(
     /\/+$/,
     '',
   );
   const pollingEnabled = env.TELEGRAM_POLLING_ENABLED === 'true';
+  const rawLocalDataDir = env.TELEGRAM_LOCAL_DATA_DIR?.trim();
+  const localDataDir = rawLocalDataDir && rawLocalDataDir.length > 0 ? rawLocalDataDir : null;
 
   return {
     botToken,
@@ -127,6 +155,7 @@ function parseTelegramConfig(env: NodeJS.ProcessEnv, fallbackSecret: string): IT
     webhookSecret,
     apiBaseUrl,
     pollingEnabled,
+    localDataDir,
   };
 }
 
@@ -197,8 +226,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     return value;
   };
 
+  const isProduction = env.NODE_ENV === 'production';
   const jwtAccessSecret = secret('JWT_ACCESS_SECRET');
   const rawEncryptionKey = env.APP_ENCRYPTION_KEY?.trim();
+  if (isProduction && !rawEncryptionKey) {
+    throw new ValidationException(
+      'Не задана переменная окружения APP_ENCRYPTION_KEY',
+      'APP_ENCRYPTION_KEY',
+      ErrorCodes.VALIDATION,
+    );
+  }
   if (rawEncryptionKey && rawEncryptionKey.length < MIN_SECRET_LENGTH) {
     throw new ValidationException(
       `APP_ENCRYPTION_KEY должен быть не короче ${MIN_SECRET_LENGTH} символов`,
@@ -206,7 +243,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ErrorCodes.VALIDATION,
     );
   }
-  const encryptionKey = rawEncryptionKey || jwtAccessSecret;
+  const encryptionKey =
+    rawEncryptionKey ||
+    Buffer.from(
+      hkdfSync(
+        'sha256',
+        jwtAccessSecret,
+        ENCRYPTION_KEY_HKDF_SALT,
+        ENCRYPTION_KEY_HKDF_INFO,
+        ENCRYPTION_KEY_BYTES,
+      ),
+    ).toString('hex');
 
   const port = Number(env.PORT ?? DEFAULT_PORT);
   const rawPublicApiUrl = env.APP_PUBLIC_API_URL?.trim();
@@ -225,10 +272,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     storageMaxUploadBytes: parseStorageMaxUploadBytes(env),
     storageMaxResumableUploadBytes: parseStorageMaxResumableUploadBytes(env),
     googleDrive: parseGoogleDriveConfig(env, publicApiUrl),
-    telegram: parseTelegramConfig(env, encryptionKey),
+    telegram: parseTelegramConfig(env, isProduction),
     gemini: parseGeminiConfig(env),
+    geminiBaseUrl: (env.GEMINI_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, ''),
+    geminiAllowServerFallback: env.GEMINI_ALLOW_SERVER_FALLBACK === 'true',
     smtp: parseSmtpConfig(env),
-    isProduction: env.NODE_ENV === 'production',
+    isProduction,
   };
 }
 

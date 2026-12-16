@@ -1,4 +1,5 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 
 import { Public } from '@/common/decorators/public.decorator';
 import { PrismaService } from '@/infrastructure/prisma/prisma.service';
@@ -16,6 +17,9 @@ export class HealthController {
   constructor(private readonly prisma: PrismaService) {}
 
   @Public()
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 1000 : 60) },
+  })
   @Get()
   public async check(): Promise<HealthCheckResponse> {
     try {

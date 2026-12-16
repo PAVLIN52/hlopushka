@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,9 +7,9 @@ import { Test } from '@nestjs/testing';
 import { CustomException, ErrorCodes } from '@/core/exceptions';
 import { AppLogger, LogLevel } from '@/core/patterns/singleton';
 
-import { APP_CONFIG, AppConfig, ITelegramConfig, loadConfig } from '@/config/app.config';
+import { APP_CONFIG, AppConfig, loadConfig } from '@/config/app.config';
 
-import { HttpTelegramClient } from './http-telegram.client';
+import { HttpTelegramClient, IHttpTelegramClientConfig } from './http-telegram.client';
 import { NoopTelegramClient } from './noop-telegram.client';
 import { ITelegramClient, TELEGRAM_CLIENT } from './telegram-client.interface';
 import { TelegramInfraModule } from './telegram-infra.module';
@@ -22,7 +22,9 @@ const VALID_ENV: NodeJS.ProcessEnv = {
   JWT_REFRESH_SECRET: 'refresh-secret-for-unit-tests-0123456789',
 };
 
-function createTelegramConfig(overrides: Partial<ITelegramConfig> = {}): ITelegramConfig {
+function createTelegramConfig(
+  overrides: Partial<IHttpTelegramClientConfig> = {},
+): IHttpTelegramClientConfig {
   return {
     botToken: SECRET_BOT_TOKEN,
     botUsername: null,
@@ -37,19 +39,36 @@ function createJsonResponse(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    body: null,
     json: async () => body,
     arrayBuffer: async () => new ArrayBuffer(0),
   } as unknown as Response;
 }
 
-function createBinaryResponse(data: Buffer, status = 200): Response {
+function createBinaryResponse(
+  data: Buffer,
+  status = 200,
+  headersInit: Record<string, string> = {},
+): Response {
   const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
 
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (copy.byteLength > 0) {
+        controller.enqueue(copy);
+      }
+      controller.close();
+    },
+  });
+
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers(headersInit),
+    body: stream,
     json: async () => {
       throw new Error('Not JSON');
     },
@@ -228,7 +247,10 @@ describe('HttpTelegramClient', () => {
     expect(result).toEqual(updates);
     const [url, init] = getFetchCall(0);
     expect(url).toBe(`https://api.telegram.org/bot${SECRET_BOT_TOKEN}/getUpdates`);
-    expect(init?.signal).toBe(controller.signal);
+    expect(init?.signal).toBeDefined();
+    expect(init?.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(init?.signal?.aborted).toBe(true);
     expect(JSON.parse(String(init?.body))).toEqual({
       offset: 1000,
       timeout: 15,
@@ -268,7 +290,7 @@ describe('HttpTelegramClient', () => {
     );
   });
 
-  it('читает локальный файл напрямую с диска при абсолютном file_path от Local Bot API Server', async () => {
+  it('читает локальный файл напрямую с диска ТОЛЬКО при настроенном localDataDir внутри каталога', async () => {
     const tempDir = await mkdtemp(join(tmpdir(), 'hlopushka-tg-'));
     const localFilePath = join(tempDir, 'big-video.mov');
     const localContent = Buffer.from('local-bot-api-2gb-stream-sample', 'utf8');
@@ -287,7 +309,10 @@ describe('HttpTelegramClient', () => {
       );
 
       const client = new HttpTelegramClient(
-        createTelegramConfig({ apiBaseUrl: 'http://telegram-bot-api:8081' }),
+        createTelegramConfig({
+          apiBaseUrl: 'http://telegram-bot-api:8081',
+          localDataDir: tempDir,
+        }),
       );
 
       const downloaded = await client.downloadFile('LOCAL_FILE_1');
@@ -298,6 +323,152 @@ describe('HttpTelegramClient', () => {
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('НИКОГДА не читает локальный файл с диска, если localDataDir не настроен (защита #16)', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'hlopushka-tg-no-local-'));
+    const secretFilePath = join(tempDir, 'secret.txt');
+    const secretContent = Buffer.from('LOCAL_DISK_SECRET_SHOULD_NOT_BE_READ', 'utf8');
+    const httpBytes = Buffer.from('http-downloaded-bytes', 'utf8');
+
+    try {
+      await writeFile(secretFilePath, secretContent);
+      fetchMock
+        .mockResolvedValueOnce(
+          createJsonResponse({
+            ok: true,
+            result: {
+              file_id: 'CLOUD_TRAVERSAL_1',
+              file_path: secretFilePath,
+              file_size: httpBytes.length,
+            },
+          }),
+        )
+        .mockResolvedValueOnce(createBinaryResponse(httpBytes));
+
+      const client = new HttpTelegramClient(createTelegramConfig({ localDataDir: null }));
+      const downloaded = await client.downloadFile('CLOUD_TRAVERSAL_1');
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(downloaded.buffer.equals(httpBytes)).toBe(true);
+      expect(downloaded.buffer.toString('utf8')).not.toContain('LOCAL_DISK_SECRET');
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('отклоняет выход за пределы localDataDir (path traversal и symlink escape)', async () => {
+    const allowedDir = await mkdtemp(join(tmpdir(), 'hlopushka-tg-allowed-'));
+    const outsideDir = await mkdtemp(join(tmpdir(), 'hlopushka-tg-outside-'));
+    const outsideFile = join(outsideDir, 'secret.env');
+    const escapeSymlink = join(allowedDir, 'escape-link.txt');
+
+    try {
+      await writeFile(outsideFile, 'SECRET=1', 'utf8');
+      await symlink(outsideFile, escapeSymlink);
+
+      const client = new HttpTelegramClient(
+        createTelegramConfig({
+          apiBaseUrl: 'http://telegram-bot-api:8081',
+          localDataDir: allowedDir,
+        }),
+      );
+
+      // Прямой путь вне localDataDir.
+      fetchMock.mockResolvedValueOnce(
+        createJsonResponse({
+          ok: true,
+          result: { file_id: 'OUTSIDE', file_path: outsideFile, file_size: 8 },
+        }),
+      );
+      await expect(client.downloadFile('OUTSIDE')).rejects.toThrow(CustomException);
+
+      // Симлинк внутри localDataDir, указывающий наружу.
+      fetchMock.mockResolvedValueOnce(
+        createJsonResponse({
+          ok: true,
+          result: { file_id: 'SYMLINK', file_path: escapeSymlink, file_size: 8 },
+        }),
+      );
+      await expect(client.downloadFile('SYMLINK')).rejects.toThrow(CustomException);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(allowedDir, { recursive: true, force: true });
+      await rm(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('отклоняет файлы превышающие maxBytes по getFile.file_size, Content-Length и при потоковом чтении', async () => {
+    const client = new HttpTelegramClient(createTelegramConfig());
+
+    // 1. Превышение по метаданным getFile.file_size (HTTP-скачивание не вызывается).
+    fetchMock.mockResolvedValueOnce(
+      createJsonResponse({
+        ok: true,
+        result: { file_id: 'BIG_META', file_path: 'docs/big.bin', file_size: 1024 },
+      }),
+    );
+    await expect(client.downloadFile('BIG_META', { maxBytes: 100 })).rejects.toMatchObject({
+      code: ErrorCodes.FILE_TOO_LARGE,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. Превышение по заголовку Content-Length.
+    fetchMock
+      .mockResolvedValueOnce(
+        createJsonResponse({
+          ok: true,
+          result: { file_id: 'BIG_HDR', file_path: 'docs/big.bin' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        createBinaryResponse(Buffer.alloc(16), 200, { 'content-length': '2048' }),
+      );
+    await expect(client.downloadFile('BIG_HDR', { maxBytes: 100 })).rejects.toMatchObject({
+      code: ErrorCodes.FILE_TOO_LARGE,
+    });
+
+    // 3. Превышение во время потокового чтения чанков без Content-Length.
+    let cancelCalled = false;
+    let chunksProduced = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksProduced += 1;
+        controller.enqueue(new Uint8Array(60));
+      },
+      cancel() {
+        cancelCalled = true;
+      },
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        createJsonResponse({
+          ok: true,
+          result: { file_id: 'BIG_STREAM', file_path: 'docs/stream.bin' },
+        }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: oversizedStream,
+      } as unknown as Response);
+    await expect(client.downloadFile('BIG_STREAM', { maxBytes: 100 })).rejects.toMatchObject({
+      code: ErrorCodes.FILE_TOO_LARGE,
+    });
+    expect(cancelCalled).toBe(true);
+    expect(chunksProduced).toBeLessThanOrEqual(3);
+  });
+
+  it('прикрепляет таймаут AbortSignal по умолчанию в requestApi', async () => {
+    fetchMock.mockResolvedValueOnce(createJsonResponse({ ok: true, result: { message_id: 7 } }));
+    const client = new HttpTelegramClient(createTelegramConfig());
+
+    await client.sendMessage({ chatId: 123, text: 'Проверка сигнала' });
+
+    const [, init] = getFetchCall(0);
+    expect(init?.signal).toBeDefined();
+    expect(init?.signal?.aborted).toBe(false);
   });
 
   it('не раскрывает botToken в CustomException и логах при HTTP 401 и HTTP 500', async () => {

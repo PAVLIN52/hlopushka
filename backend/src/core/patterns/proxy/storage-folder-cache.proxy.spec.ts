@@ -1,6 +1,7 @@
 import { CustomException, ErrorCodes, ValidationException } from '@/core/exceptions';
 
 import {
+  DEFAULT_FOLDER_CACHE_MAX_ENTRIES,
   DEFAULT_FOLDER_CACHE_TTL_MS,
   IStorageFolderMeta,
   IStorageFolderResolver,
@@ -239,7 +240,7 @@ describe('StorageFolderCacheProxy (паттерн Proxy)', () => {
     expect(proxy.size).toBe(0);
   });
 
-  it('выбрасывает ValidationException при некорректном ttlMs', () => {
+  it('выбрасывает ValidationException при некорректном ttlMs или maxEntries', () => {
     const { resolver } = createMockResolver();
 
     expect(() => new StorageFolderCacheProxy(resolver, -1)).toThrow(ValidationException);
@@ -247,6 +248,116 @@ describe('StorageFolderCacheProxy (паттерн Proxy)', () => {
     expect(() => new StorageFolderCacheProxy(resolver, Number.POSITIVE_INFINITY)).toThrow(
       ValidationException,
     );
+    expect(() => new StorageFolderCacheProxy(resolver, 1_000, Date.now, 0)).toThrow(
+      ValidationException,
+    );
+    expect(() => new StorageFolderCacheProxy(resolver, 1_000, Date.now, -5)).toThrow(
+      ValidationException,
+    );
+    expect(() => new StorageFolderCacheProxy(resolver, 1_000, Date.now, 1.5)).toThrow(
+      ValidationException,
+    );
+    expect(DEFAULT_FOLDER_CACHE_MAX_ENTRIES).toBe(1_000);
+  });
+
+  it('ограничивает размер кэша через maxEntries с LRU-вытеснением и обновлением позиции на hit', async () => {
+    const { resolver, resolveFolder } = createMockResolver();
+    resolveFolder.mockImplementation(async (key) => createMeta(`id:${key}`, key));
+
+    const proxy = new StorageFolderCacheProxy(resolver, 60_000, () => 1_000, {
+      maxEntries: 2,
+      sweepIntervalMs: 0,
+    });
+
+    await proxy.resolveFolder('k1');
+    await proxy.resolveFolder('k2');
+    expect(proxy.size).toBe(2);
+
+    // Обращение к k1 делает его наиболее свежим, поэтому вытеснится k2.
+    await proxy.resolveFolder('k1');
+    expect(resolveFolder).toHaveBeenCalledTimes(2);
+
+    await proxy.resolveFolder('k3');
+    expect(proxy.size).toBe(2);
+    expect(resolveFolder).toHaveBeenCalledTimes(3);
+
+    // k1 и k3 в кэше — новых вызовов резолвера нет.
+    await proxy.resolveFolder('k1');
+    await proxy.resolveFolder('k3');
+    expect(resolveFolder).toHaveBeenCalledTimes(3);
+
+    // k2 был вытеснен — идёт повторный запрос к реальному резолверу.
+    await proxy.resolveFolder('k2');
+    expect(resolveFolder).toHaveBeenCalledTimes(4);
+    expect(proxy.size).toBe(2);
+
+    proxy.dispose();
+  });
+
+  it('удаляет просроченные записи при вставке новой записи вместо вытеснения актуальной', async () => {
+    let currentTime = 1_000;
+    const { resolver, resolveFolder } = createMockResolver();
+    resolveFolder.mockImplementation(async (key) => createMeta(`id:${key}`, key));
+
+    const proxy = new StorageFolderCacheProxy(resolver, 5_000, () => currentTime, {
+      maxEntries: 2,
+      sweepIntervalMs: 0,
+    });
+
+    await proxy.resolveFolder('k1');
+    currentTime = 4_000;
+    await proxy.resolveFolder('k2');
+
+    // k1 истекает в 6_000, k2 действителен до 9_000.
+    currentTime = 6_500;
+    await proxy.resolveFolder('k3');
+    expect(proxy.size).toBe(2);
+
+    // k2 остался в кэше (не был вытеснен), потому что просроченный k1 был очищен первым.
+    await proxy.resolveFolder('k2');
+    expect(resolveFolder).toHaveBeenCalledTimes(3);
+
+    proxy.dispose();
+  });
+
+  it('invalidate(), invalidatePrefix() и clear() отменяют кэширование запоздалых in-flight ответов (#45)', async () => {
+    const { resolver, resolveFolder } = createMockResolver();
+    const resolvers = new Map<string, (meta: IStorageFolderMeta) => void>();
+    resolveFolder.mockImplementation(
+      (key) =>
+        new Promise<IStorageFolderMeta>((resolve) => {
+          resolvers.set(`${key}#${resolveFolder.mock.calls.length}`, resolve);
+        }),
+    );
+
+    const proxy = new StorageFolderCacheProxy(resolver, 60_000, () => 1_000, {
+      sweepIntervalMs: 0,
+    });
+
+    // 1. invalidate(key) во время in-flight
+    const p1 = proxy.resolveFolder('studio-1:p1');
+    proxy.invalidate('studio-1:p1');
+    resolvers.get('studio-1:p1#1')!(createMeta('stale-1'));
+    await expect(p1).resolves.toEqual(createMeta('stale-1'));
+    expect(proxy.size).toBe(0);
+
+    // 2. invalidatePrefix(prefix) во время in-flight
+    const p2 = proxy.resolveFolder('studio-1:p2');
+    const pOther = proxy.resolveFolder('studio-2:p1');
+    proxy.invalidatePrefix('studio-1:');
+    resolvers.get('studio-1:p2#2')!(createMeta('stale-2'));
+    resolvers.get('studio-2:p1#3')!(createMeta('fresh-other'));
+    await Promise.all([p2, pOther]);
+    expect(proxy.size).toBe(1);
+
+    // 3. clear() во время in-flight
+    const p3 = proxy.resolveFolder('studio-3:p1');
+    proxy.clear();
+    resolvers.get('studio-3:p1#4')!(createMeta('stale-3'));
+    await p3;
+    expect(proxy.size).toBe(0);
+
+    proxy.dispose();
   });
 
   it('содержит все коды ошибок инкремента 003 в ErrorCodes', () => {

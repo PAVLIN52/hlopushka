@@ -14,7 +14,12 @@ import {
   TelegramUserStatusDto,
 } from '@hlopushka/shared';
 
-import { AccessDeniedException, ErrorCodes, NotFoundException } from '@/core/exceptions';
+import {
+  AccessDeniedException,
+  ConflictException,
+  ErrorCodes,
+  NotFoundException,
+} from '@/core/exceptions';
 import { AppLogger } from '@/core/patterns/singleton';
 import type {
   IAiMediaPart,
@@ -23,7 +28,6 @@ import type {
 } from '@/core/patterns/strategy/ai-message-analyzer.interface';
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
-import { AI_MESSAGE_ANALYZER } from '@/infrastructure/ai/ai-provider.token';
 import type { IStorageProvider } from '@/infrastructure/storage';
 import {
   ITelegramCallbackQuery,
@@ -37,12 +41,14 @@ import {
   TELEGRAM_CLIENT,
 } from '@/infrastructure/telegram/telegram-client.interface';
 
+import { AiService } from '@/modules/ai/ai.service';
 import { AttachmentsRepository } from '@/modules/attachments/attachments.repository';
 import { InboxRepository } from '@/modules/inbox/inbox.repository';
 import { InboxService } from '@/modules/inbox/inbox.service';
 import { IResolvedStorageProvider, StorageService } from '@/modules/storage/storage.service';
 
 import {
+  IProjectMemberTelegramInfo,
   IStudioProjectSummary,
   ITelegramPendingDraftRecord,
   IUserTelegramProfile,
@@ -78,6 +84,12 @@ const SUPPORTED_AI_MEDIA_MIMES = new Set<string>([
   'audio/x-m4a',
 ]);
 const MAX_EXTERNAL_URL_LENGTH = 1000;
+const AI_RATE_LIMIT_WINDOW_MS = 60_000;
+const AI_USER_RATE_LIMIT_MAX = 15;
+const AI_STUDIO_RATE_LIMIT_MAX = 40;
+const NOTIFY_RATE_LIMIT_WINDOW_MS = 60_000;
+const NOTIFY_ACTOR_RATE_LIMIT_MAX = 5;
+const MAX_RATE_LIMIT_KEYS = 10_000;
 
 const COMMAND_PATTERN = /^\/([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?:\s+([\s\S]*))?$/;
 const LEADING_COUNT_PATTERN = /^(\d+)(?:\s+([\s\S]+))?$/;
@@ -323,6 +335,79 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Ограниченный по памяти скользящий лимитер запросов (sliding window). */
+class BoundedSlidingWindowLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(
+    private readonly windowMs: number,
+    private readonly maxRequests: number,
+    private readonly maxKeys: number = MAX_RATE_LIMIT_KEYS,
+  ) {}
+
+  /** Проверяет, допускается ли ещё один запрос для `key` без фиксации. */
+  public canAccept(key: string, now: number = Date.now()): boolean {
+    return this.pruneKey(key, now).length < this.maxRequests;
+  }
+
+  /** Фиксирует выполненный запрос для `key`, ограничивая максимальный размер карты. */
+  public record(key: string, now: number = Date.now()): void {
+    const timestamps = this.pruneKey(key, now);
+    if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
+      this.evictExpiredOrOldest(now);
+    }
+    timestamps.push(now);
+    this.hits.set(key, timestamps);
+  }
+
+  /** Атомарно проверяет и фиксирует запрос; возвращает `false` при превышении лимита. */
+  public tryConsume(key: string, now: number = Date.now()): boolean {
+    if (!this.canAccept(key, now)) {
+      return false;
+    }
+    this.record(key, now);
+    return true;
+  }
+
+  /** Очищает все накопленные окна (принцип IV). */
+  public clear(): void {
+    this.hits.clear();
+  }
+
+  private pruneKey(key: string, now: number): number[] {
+    const existing = this.hits.get(key);
+    if (!existing) return [];
+    const cutoff = now - this.windowMs;
+    const active = existing.filter((ts) => ts > cutoff);
+    if (active.length === 0) {
+      this.hits.delete(key);
+      return [];
+    }
+    if (active.length !== existing.length) {
+      this.hits.set(key, active);
+    }
+    return active;
+  }
+
+  private evictExpiredOrOldest(now: number): void {
+    const cutoff = now - this.windowMs;
+    for (const [key, timestamps] of this.hits.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) {
+        this.hits.delete(key);
+      } else if (active.length !== timestamps.length) {
+        this.hits.set(key, active);
+      }
+    }
+    if (this.hits.size >= this.maxKeys) {
+      const oldestKey = this.hits.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.hits.delete(oldestKey);
+      }
+    }
+  }
+}
+
 /**
  * Оркестратор интеграции Telegram: привязка личных аккаунтов и групповых чатов,
  * буферизация сообщений, командный ИИ-разбор `/add` (Strategy `IAiMessageAnalyzer`),
@@ -332,15 +417,28 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 export class TelegramService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = AppLogger.getInstance();
   private readonly privateBatches = new Map<string, IPrivateMessageBatch>();
+  private readonly aiUserLimiter = new BoundedSlidingWindowLimiter(
+    AI_RATE_LIMIT_WINDOW_MS,
+    AI_USER_RATE_LIMIT_MAX,
+  );
+  private readonly aiStudioLimiter = new BoundedSlidingWindowLimiter(
+    AI_RATE_LIMIT_WINDOW_MS,
+    AI_STUDIO_RATE_LIMIT_MAX,
+  );
+  private readonly notifyActorLimiter = new BoundedSlidingWindowLimiter(
+    NOTIFY_RATE_LIMIT_WINDOW_MS,
+    NOTIFY_ACTOR_RATE_LIMIT_MAX,
+  );
   private privateBatchDebounceMs: number;
   private pollingAbortController: AbortController | null = null;
   private pollingTask: Promise<void> | null = null;
   private cachedBotUsername: string | null = null;
+  private disposed = false;
 
   constructor(
     private readonly repo: TelegramRepository,
     @Inject(TELEGRAM_CLIENT) private readonly telegram: ITelegramClient,
-    @Inject(AI_MESSAGE_ANALYZER) private readonly ai: IAiMessageAnalyzer,
+    private readonly aiService: AiService,
     private readonly inboxRepo: InboxRepository,
     private readonly inboxService: InboxService,
     private readonly attachmentsRepo: AttachmentsRepository,
@@ -410,15 +508,18 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
 
   /** Возвращает сводный статус Telegram-бота, активного ИИ-провайдера и чатов студии. */
   public async getStudioStatus(studioId: string): Promise<StudioTelegramStatusDto> {
-    const chats = await this.repo.findStudioChats(studioId);
+    const [chats, analyzer] = await Promise.all([
+      this.repo.findStudioChats(studioId),
+      this.aiService.resolveAnalyzerForStudio(studioId),
+    ]);
     const botConfigured = this.telegram.isConfigured();
     const botUsername = await this.resolveBotUsername(botConfigured);
 
     return {
       botConfigured,
       botUsername,
-      aiProvider: this.ai.providerName,
-      aiModel: this.ai.modelName,
+      aiProvider: analyzer.providerName,
+      aiModel: analyzer.modelName,
       chats: chats.map((chat) => ({
         id: chat.id,
         studioId: chat.studioId,
@@ -458,11 +559,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Проверяет заголовок `X-Telegram-Bot-Api-Secret-Token` в constant-time по SHA-256
-   * без утечки длины секрета. При несовпадении бросает `AccessDeniedException` (403).
+   * без утечки длины секрета. Никогда не использует fallback на `encryptionKey`.
+   * При отсутствии `config.telegram.webhookSecret` или несовпадении бросает `AccessDeniedException` (403).
    */
   public verifyWebhookSecret(headerToken: string | undefined): void {
-    const expectedSecret = this.config.telegram?.webhookSecret ?? this.config.encryptionKey;
-    if (!headerToken || headerToken.trim().length === 0) {
+    const expectedSecret = this.config.telegram?.webhookSecret?.trim();
+    if (!expectedSecret || !headerToken || headerToken.trim().length === 0) {
       throw new AccessDeniedException(
         'Неверный секретный токен Telegram webhook',
         null,
@@ -551,9 +653,18 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Обрабатывает `/start <КОД>` — привязку личного Telegram-аккаунта пользователя. */
+  /** Обрабатывает `/start <КОД>` — привязку личного Telegram-аккаунта пользователя (только в личке). */
   private async handleStartCommand(message: ITelegramMessage, args: string): Promise<void> {
     if (!message.from) return;
+
+    if (message.chat.type !== 'private') {
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text: '❌ Команду /start для привязки личного аккаунта нужно отправлять в личном чате с ботом.',
+      });
+      return;
+    }
 
     const code = args.split(/\s+/)[0]?.trim() ?? '';
     if (code.length === 0) {
@@ -563,6 +674,29 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         text:
           'Привет! Чтобы привязать Telegram к «Хлопушке», откройте настройки интеграций, ' +
           'сгенерируйте одноразовый код и отправьте сюда: /start <КОД>.',
+      });
+      return;
+    }
+
+    const telegramUserId = BigInt(message.from.id);
+    const pendingCode = await this.repo.findValidLinkCode(code, TelegramLinkKind.USER);
+    if (!pendingCode) {
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text: '❌ Код привязки недействителен или истёк. Запросите новый код в «Хлопушке».',
+      });
+      return;
+    }
+
+    const existingOwner = await this.repo.findUserByTelegramId(telegramUserId);
+    if (existingOwner && existingOwner.id !== pendingCode.userId) {
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text:
+          '❌ Этот Telegram-аккаунт уже привязан к другому профилю Хлопушки. ' +
+          'Сначала отвяжите его в настройках старого аккаунта.',
       });
       return;
     }
@@ -577,19 +711,31 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const linkedUser = await this.repo.linkUserTelegram(
-      consumed.userId,
-      BigInt(message.from.id),
-      message.from.username ?? null,
-    );
+    try {
+      const linkedUser = await this.repo.linkUserTelegram(
+        consumed.userId,
+        telegramUserId,
+        message.from.username ?? null,
+      );
 
-    await this.telegram.sendMessage({
-      chatId: BigInt(message.chat.id),
-      replyToMessageId: message.message_id,
-      text:
-        `✅ Telegram привязан к аккаунту «${linkedUser.name}» в «Хлопушке»!\n\n` +
-        'Теперь вы можете пересылать сообщения и файлы прямо сюда или вызывать /add в привязанных групповых чатах.',
-    });
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text:
+          `✅ Telegram привязан к аккаунту «${linkedUser.name}» в «Хлопушке»!\n\n` +
+          'Теперь вы можете пересылать сообщения и файлы прямо сюда или вызывать /add в привязанных групповых чатах.',
+      });
+    } catch (error: unknown) {
+      if (error instanceof ConflictException) {
+        await this.telegram.sendMessage({
+          chatId: BigInt(message.chat.id),
+          replyToMessageId: message.message_id,
+          text: `❌ ${error.message}`,
+        });
+        return;
+      }
+      throw error;
+    }
   }
 
   /** Обрабатывает `/link <КОД>` — привязку группового чата к студии (только для `HEAD`). */
@@ -645,6 +791,18 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    const existingChat = await this.repo.findChatByTelegramChatId(BigInt(message.chat.id));
+    if (existingChat && existingChat.studioId !== pendingCode.studioId) {
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text:
+          '❌ Этот чат уже привязан к другой студии. ' +
+          'Сначала отвяжите его в настройках прежней студии.',
+      });
+      return;
+    }
+
     const consumed = await this.repo.consumeValidLinkCode(code, TelegramLinkKind.STUDIO_CHAT);
     if (!consumed || !consumed.studioId) {
       await this.telegram.sendMessage({
@@ -656,20 +814,32 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
 
     const chatTitle = message.chat.title?.trim() || `Чат ${message.chat.id}`;
-    const chatLink = await this.repo.upsertStudioChatLink({
-      studioId: consumed.studioId,
-      chatId: BigInt(message.chat.id),
-      title: chatTitle,
-      linkedById: user.id,
-    });
+    try {
+      const chatLink = await this.repo.upsertStudioChatLink({
+        studioId: consumed.studioId,
+        chatId: BigInt(message.chat.id),
+        title: chatTitle,
+        linkedById: user.id,
+      });
 
-    await this.telegram.sendMessage({
-      chatId: BigInt(message.chat.id),
-      replyToMessageId: message.message_id,
-      text:
-        `✅ Чат привязан к студии «${chatLink.studioName}»! ` +
-        'Используйте /add реплаем или /add 5 для отправки материалов.',
-    });
+      await this.telegram.sendMessage({
+        chatId: BigInt(message.chat.id),
+        replyToMessageId: message.message_id,
+        text:
+          `✅ Чат привязан к студии «${chatLink.studioName}»! ` +
+          'Используйте /add реплаем или /add 5 для отправки материалов.',
+      });
+    } catch (error: unknown) {
+      if (error instanceof ConflictException || error instanceof AccessDeniedException) {
+        await this.telegram.sendMessage({
+          chatId: BigInt(message.chat.id),
+          replyToMessageId: message.message_id,
+          text: `❌ ${error.message}`,
+        });
+        return;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -847,9 +1017,27 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     collected: ICollectedAddPayload,
   ): Promise<void> {
     const chatId = BigInt(message.chat.id);
-    const projects = await this.repo.findStudioProjects(studioContext.studioId);
-    const mediaParts = await this.collectMediaPartsForAi(collected.files);
-    const analysis = await this.ai.analyze({
+    const now = Date.now();
+    if (
+      !this.aiUserLimiter.canAccept(user.id, now) ||
+      !this.aiStudioLimiter.canAccept(studioContext.studioId, now)
+    ) {
+      await this.telegram.sendMessage({
+        chatId,
+        replyToMessageId: message.message_id,
+        text: '⏳ Слишком много запросов на разбор материалов. Пожалуйста, подождите минуту и попробуйте снова.',
+      });
+      return;
+    }
+    this.aiUserLimiter.record(user.id, now);
+    this.aiStudioLimiter.record(studioContext.studioId, now);
+
+    const [projects, analyzer] = await Promise.all([
+      this.repo.findAccessibleStudioProjects(studioContext.studioId, user.id, studioContext.role),
+      this.aiService.resolveAnalyzerForStudio(studioContext.studioId),
+    ]);
+    const mediaParts = await this.collectMediaPartsForAi(collected.files, analyzer.providerName);
+    const analysis = await analyzer.analyze({
       messages: collected.messages,
       projects,
       ...(collected.projectHint ? { projectHint: collected.projectHint } : {}),
@@ -902,23 +1090,27 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   /** Загружает до 4 изображений/голосовых (до 8 МБ) для мультимодального разбора в Gemini. */
   private async collectMediaPartsForAi(
     files: readonly ITelegramStoredFileDescriptor[],
+    providerName: IAiMessageAnalyzer['providerName'],
   ): Promise<IAiMediaPart[]> {
-    if (!this.telegram.isConfigured() || this.ai.providerName !== 'gemini' || files.length === 0) {
+    if (!this.telegram.isConfigured() || providerName !== 'gemini' || files.length === 0) {
       return [];
     }
 
     const candidates = files
       .filter((file) => {
         const mime = file.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
-        const withinLimit = file.fileSize <= 0 || file.fileSize <= MAX_AI_MEDIA_BYTES;
-        return SUPPORTED_AI_MEDIA_MIMES.has(mime) && withinLimit;
+        // При неизвестном размере (`fileSize <= 0`) лимит всё равно строго проверяется в `downloadFile`.
+        const exceedsKnownLimit = file.fileSize > MAX_AI_MEDIA_BYTES;
+        return SUPPORTED_AI_MEDIA_MIMES.has(mime) && !exceedsKnownLimit;
       })
       .slice(0, MAX_AI_MEDIA_PARTS);
 
     const parts: IAiMediaPart[] = [];
     for (const file of candidates) {
       try {
-        const downloaded = await this.telegram.downloadFile(file.fileId);
+        const downloaded = await this.telegram.downloadFile(file.fileId, {
+          maxBytes: MAX_AI_MEDIA_BYTES,
+        });
         if (downloaded.sizeBytes > 0 && downloaded.sizeBytes <= MAX_AI_MEDIA_BYTES) {
           parts.push({
             mimeType: file.mimeType.split(';')[0]?.trim().toLowerCase() || 'image/jpeg',
@@ -1130,6 +1322,20 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    const isGroupDraft =
+      draft.chatId < 0n ||
+      (callbackQuery.message !== undefined && callbackQuery.message.chat.type !== 'private');
+    if (isGroupDraft) {
+      const linkedChat = await this.repo.findChatByTelegramChatId(draft.chatId);
+      if (!linkedChat || linkedChat.studioId !== draft.studioId) {
+        await this.telegram.answerCallbackQuery(
+          callbackQuery.id,
+          'Этот чат больше не привязан к студии',
+        );
+        return;
+      }
+    }
+
     const chatId = callbackQuery.message ? BigInt(callbackQuery.message.chat.id) : draft.chatId;
     const messageId = callbackQuery.message?.message_id;
 
@@ -1139,12 +1345,19 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (action === 'pick') {
-      await this.handlePickProjectCallback(callbackQuery.id, draft, chatId, messageId);
+      await this.handlePickProjectCallback(
+        callbackQuery.id,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+      );
       return;
     }
 
     if (action === 'back') {
-      await this.handleBackCallback(callbackQuery.id, draft, role, chatId, messageId);
+      await this.handleBackCallback(callbackQuery.id, draft, caller, role, chatId, messageId);
       return;
     }
 
@@ -1153,6 +1366,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         callbackQuery.id,
         draft,
         extra,
+        caller,
         role,
         chatId,
         messageId,
@@ -1204,17 +1418,24 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     await this.telegram.answerCallbackQuery(callbackQueryId, 'Черновик отменён');
   }
 
-  /** Показывает inline-список проектов студии для смены целевого проекта черновика. */
+  /** Показывает inline-список доступных пользователю проектов студии для смены целевого проекта. */
   private async handlePickProjectCallback(
     callbackQueryId: string,
     draft: ITelegramPendingDraftRecord,
+    caller: IUserTelegramProfile,
+    role: StudioRole,
     chatId: bigint,
     messageId: number | undefined,
     notice?: string,
   ): Promise<void> {
-    const projects = await this.repo.findStudioProjects(draft.studioId);
+    const projects = await this.repo.findAccessibleStudioProjects(draft.studioId, caller.id, role);
     if (projects.length === 0) {
-      await this.telegram.answerCallbackQuery(callbackQueryId, 'В студии пока нет проектов');
+      await this.telegram.answerCallbackQuery(
+        callbackQueryId,
+        role === StudioRole.HEAD
+          ? 'В студии пока нет проектов'
+          : 'У вас нет доступных проектов в этой студии',
+      );
       return;
     }
 
@@ -1233,11 +1454,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   private async handleBackCallback(
     callbackQueryId: string,
     draft: ITelegramPendingDraftRecord,
+    caller: IUserTelegramProfile,
     role: StudioRole,
     chatId: bigint,
     messageId: number | undefined,
   ): Promise<void> {
-    const projects = await this.repo.findStudioProjects(draft.studioId);
+    const projects = await this.repo.findAccessibleStudioProjects(draft.studioId, caller.id, role);
     const projectTitle =
       projects.find((project) => project.id === draft.suggestedProjectId)?.title ?? null;
 
@@ -1252,11 +1474,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     await this.telegram.answerCallbackQuery(callbackQueryId);
   }
 
-  /** Обновляет выбранный проект черновика и возвращает клавиатуру действий. */
+  /** Обновляет выбранный проект черновика (с проверкой RBAC) и возвращает клавиатуру действий. */
   private async handleSelectProjectCallback(
     callbackQueryId: string,
     draft: ITelegramPendingDraftRecord,
     projectId: string | undefined,
+    caller: IUserTelegramProfile,
     role: StudioRole,
     chatId: bigint,
     messageId: number | undefined,
@@ -1266,12 +1489,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const projects = await this.repo.findStudioProjects(draft.studioId);
+    const projects = await this.repo.findAccessibleStudioProjects(draft.studioId, caller.id, role);
     const selected =
       projects.find((project) => project.id === projectId) ??
       projects.find((project) => project.id.startsWith(projectId));
     if (!selected) {
-      await this.telegram.answerCallbackQuery(callbackQueryId, 'Проект не найден в этой студии');
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Проект не найден или недоступен');
       return;
     }
 
@@ -1292,9 +1515,10 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Подтверждает черновик: создаёт `InboxItem` (`source = TELEGRAM`), перекладывает файлы
-   * в облачное хранилище студии (папка `Telegram`), а при `task` / `notify` дополнительно
-   * конвертирует материал в задачу (`HEAD`) или уведомляет участников проекта.
+   * Подтверждает черновик: проверяет права, атомарно забирает черновик (`claimDraftById`),
+   * создаёт `InboxItem` (`source = TELEGRAM`), перекладывает файлы в облачное хранилище студии
+   * (папка `Telegram`), а при `task` / `notify` конвертирует материал в задачу (`HEAD`)
+   * или асинхронно уведомляет участников проекта.
    */
   private async handleCommitDraftCallback(
     callbackQueryId: string,
@@ -1320,6 +1544,8 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       await this.handlePickProjectCallback(
         callbackQueryId,
         draft,
+        caller,
+        role,
         chatId,
         messageId,
         'Сначала выберите проект',
@@ -1335,10 +1561,33 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       await this.handlePickProjectCallback(
         callbackQueryId,
         draft,
+        caller,
+        role,
         chatId,
         messageId,
         'Проект не найден, выберите другой',
       );
+      return;
+    }
+
+    if (role !== StudioRole.HEAD) {
+      const accessibleProjects = await this.repo.findAccessibleStudioProjects(
+        draft.studioId,
+        caller.id,
+        role,
+      );
+      if (!accessibleProjects.some((item) => item.id === project.id)) {
+        await this.telegram.answerCallbackQuery(
+          callbackQueryId,
+          'У вас нет доступа к выбранному проекту',
+        );
+        return;
+      }
+    }
+
+    const claimed = await this.repo.claimDraftById(draft.id);
+    if (!claimed) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Черновик уже обработан');
       return;
     }
 
@@ -1432,8 +1681,6 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         targetUrl,
       );
     }
-
-    await this.repo.deleteDraft(draft.id);
 
     const lines = [
       createsTask
@@ -1558,9 +1805,25 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     uploadedById: string,
     file: ITelegramStoredFileDescriptor,
   ): Promise<boolean> {
+    const maxBytes = this.config.storageMaxUploadBytes;
+    if (file.fileSize > maxBytes) {
+      this.logger.warn(
+        `Файл Telegram (${file.fileName}) превышает допустимый лимит загрузки (${file.fileSize} > ${maxBytes} Б)`,
+        LOG_CONTEXT,
+      );
+      return false;
+    }
+
     let buffer: Buffer | null = null;
     try {
-      const downloaded = await this.telegram.downloadFile(file.fileId);
+      const downloaded = await this.telegram.downloadFile(file.fileId, { maxBytes });
+      if (downloaded.sizeBytes > maxBytes) {
+        this.logger.warn(
+          `Скачанный файл Telegram (${file.fileName}) превышает допустимый лимит загрузки (${downloaded.sizeBytes} > ${maxBytes} Б)`,
+          LOG_CONTEXT,
+        );
+        return false;
+      }
       buffer = downloaded.buffer;
 
       const fileName = sanitizeFileName(file.fileName);
@@ -1616,7 +1879,10 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Отправляет краткое Telegram-уведомление участникам проекта с включёнными уведомлениями. */
+  /**
+   * Запускает асинхронную рассылку кратких Telegram-уведомлений участникам проекта
+   * с ограничением частоты на отправителя, не блокируя обработчик webhook/polling.
+   */
   private async notifyProjectMembers(
     projectId: string,
     projectTitle: string,
@@ -1624,6 +1890,14 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     caller: IUserTelegramProfile,
     materialsUrl: string,
   ): Promise<number> {
+    if (!this.notifyActorLimiter.tryConsume(caller.id)) {
+      this.logger.warn(
+        `Превышен лимит рассылки Telegram-уведомлений для пользователя ${caller.id}`,
+        LOG_CONTEXT,
+      );
+      return 0;
+    }
+
     const members = await this.repo.findProjectMembersWithTelegram(projectId);
     const recipients = members.filter(
       (member) =>
@@ -1631,8 +1905,10 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         member.telegramUserId !== null &&
         member.notificationsEnabled,
     );
+    if (recipients.length === 0) {
+      return 0;
+    }
 
-    let sentCount = 0;
     const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
     const textLines = [
       `🔔 Новый материал в проекте «${projectTitle}»`,
@@ -1644,25 +1920,43 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     ];
     const notificationText = textLines.join('\n');
 
-    for (const recipient of recipients) {
-      if (recipient.telegramUserId === null) continue;
-      try {
-        await this.telegram.sendMessage({
-          chatId: recipient.telegramUserId,
-          text: notificationText,
-        });
-        sentCount += 1;
-      } catch (error: unknown) {
-        this.logger.warn(
-          `Не удалось отправить Telegram-уведомление пользователю ${recipient.userId}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-          LOG_CONTEXT,
-        );
-      }
-    }
+    void this.deliverNotificationsAsync(recipients, notificationText);
 
-    return sentCount;
+    return recipients.length;
+  }
+
+  /** Выполняет фоновую отправку Telegram-уведомлений с безопасной изоляцией ошибок. */
+  private async deliverNotificationsAsync(
+    recipients: readonly IProjectMemberTelegramInfo[],
+    notificationText: string,
+  ): Promise<void> {
+    try {
+      for (const recipient of recipients) {
+        if (this.disposed) return;
+        if (recipient.telegramUserId === null) continue;
+        try {
+          await this.telegram.sendMessage({
+            chatId: recipient.telegramUserId,
+            text: notificationText,
+          });
+        } catch (error: unknown) {
+          this.logger.warn(
+            `Не удалось отправить Telegram-уведомление пользователю ${recipient.userId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            LOG_CONTEXT,
+          );
+        }
+      }
+    } catch (error: unknown) {
+      this.logger.error(
+        `Непредвиденный сбой фоновой рассылки Telegram-уведомлений: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        LOG_CONTEXT,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
   }
 
   /** Форматирует карточку черновика для отправки в Telegram. */
@@ -1866,8 +2160,10 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     this.dispose();
   }
 
-  /** Немедленно прерывает фоновый long-polling цикл и очищает таймеры пакетов личных сообщений. */
+  /** Немедленно прерывает фоновый long-polling цикл и очищает таймеры и лимитеры. */
   public dispose(): void {
+    this.disposed = true;
+
     for (const batch of this.privateBatches.values()) {
       if (batch.timer !== null) {
         clearTimeout(batch.timer);
@@ -1875,6 +2171,9 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       }
     }
     this.privateBatches.clear();
+    this.aiUserLimiter.clear();
+    this.aiStudioLimiter.clear();
+    this.notifyActorLimiter.clear();
 
     if (this.pollingAbortController) {
       this.pollingAbortController.abort();

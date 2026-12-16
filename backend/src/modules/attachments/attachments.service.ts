@@ -1,17 +1,28 @@
 import { randomUUID } from 'node:crypto';
 
-import { Inject, Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import type {} from 'multer';
 
-import { AttachmentDto, ResumableUploadSessionDto, StorageProvider } from '@hlopushka/shared';
+import {
+  AttachmentDto,
+  BoardEvent,
+  ResumableUploadSessionDto,
+  StorageProvider,
+} from '@hlopushka/shared';
 
-import { ErrorCodes, NotFoundException, ValidationException } from '@/core/exceptions';
+import {
+  ConflictException,
+  ErrorCodes,
+  NotFoundException,
+  ValidationException,
+} from '@/core/exceptions';
+import { BoardEventBus, IObserver } from '@/core/patterns/observer';
 import type { IStorageFolderMeta } from '@/core/patterns/proxy';
 import { AppLogger } from '@/core/patterns/singleton';
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
 
-import { StorageService } from '@/modules/storage/storage.service';
+import { IResolvedStorageProvider, StorageService } from '@/modules/storage/storage.service';
 
 import { AttachmentsRepository } from './attachments.repository';
 import { AttachmentsQueryDto } from './dto/attachments-query.dto';
@@ -30,6 +41,10 @@ const MAX_EXTERNAL_URL_LENGTH = 1000;
 const MAX_RELATIVE_PATH_LENGTH = 500;
 const MAX_RELATIVE_PATH_DEPTH = 10;
 const UPLOAD_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_SESSIONS_PER_USER = 20;
+const MAX_GLOBAL_SESSIONS = 200;
+const MAX_SYNC_CLOUD_DELETIONS_PER_FOLDER = 100;
+const CLOUD_DELETION_CONCURRENCY = 4;
 const FOLDER_TASKS = 'Задачи';
 const FOLDER_MATERIALS = 'Материалы';
 const GOOGLE_DRIVE_FOLDER_LINK_RE = /^https:\/\/drive\.google\.com\/drive\/folders\/([^/?#]+)/;
@@ -182,17 +197,33 @@ function normalizeUploadedFileName(rawName: string | undefined): string {
  * с откатом при сбое БД, прикрепление внешних ссылок и безопасное удаление.
  */
 @Injectable()
-export class AttachmentsService implements OnModuleDestroy {
+export class AttachmentsService implements OnModuleInit, OnModuleDestroy {
   private readonly uploadSessions = new Map<string, IActiveUploadSession>();
+  private unsubscribeBeforeDisconnect: (() => void) | null = null;
+  private readonly boardObserver: IObserver<BoardEvent> = {
+    update: (event: BoardEvent) => this.handleBoardEvent(event),
+  };
 
   constructor(
     private readonly repo: AttachmentsRepository,
     private readonly storage: StorageService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly events?: BoardEventBus,
   ) {}
 
-  /** Детерминированно очищает активные resumable-сессии при остановке модуля (принцип IV). */
+  /** Подписывается на события отзыва прав и отключения/замены хранилища студии. */
+  public onModuleInit(): void {
+    this.events?.subscribe(this.boardObserver);
+    this.unsubscribeBeforeDisconnect = this.storage.registerBeforeDisconnectListener((studioId) =>
+      this.abortSessionsForStudio(studioId),
+    );
+  }
+
+  /** Детерминированно очищает подписки и активные resumable-сессии при остановке модуля (принцип IV). */
   public onModuleDestroy(): void {
+    this.events?.unsubscribe(this.boardObserver);
+    this.unsubscribeBeforeDisconnect?.();
+    this.unsubscribeBeforeDisconnect = null;
     this.uploadSessions.clear();
   }
 
@@ -305,6 +336,7 @@ export class AttachmentsService implements OnModuleDestroy {
     clientOrigin?: string,
   ): Promise<ResumableUploadSessionDto> {
     this.sweepExpiredSessions();
+    this.assertSessionCapacity(userId);
 
     if (!Number.isFinite(dto.sizeBytes) || dto.sizeBytes <= 0) {
       throw new ValidationException(
@@ -388,8 +420,7 @@ export class AttachmentsService implements OnModuleDestroy {
 
     const sessionId = randomUUID();
     const expiresAt = new Date(Date.now() + UPLOAD_SESSION_TTL_MS);
-
-    this.uploadSessions.set(sessionId, {
+    const session: IActiveUploadSession = {
       sessionId,
       projectId,
       studioId: project.studioId,
@@ -406,7 +437,17 @@ export class AttachmentsService implements OnModuleDestroy {
       uploadUrl: init.uploadUrl,
       providerSessionId: init.providerSessionId,
       expiresAt,
-    });
+    };
+
+    this.sweepExpiredSessions();
+    try {
+      this.assertSessionCapacity(userId);
+    } catch (capError: unknown) {
+      await this.abortProviderSession(session);
+      throw capError;
+    }
+
+    this.uploadSessions.set(sessionId, session);
 
     return {
       sessionId,
@@ -421,7 +462,8 @@ export class AttachmentsService implements OnModuleDestroy {
 
   /**
    * Верифицирует загруженный через resumable-сессию файл у провайдера и создаёт запись вложения.
-   * Сессия одноразовая; при ошибке записи в БД загруженный файл удаляется у провайдера.
+   * Сессия одноразовая; при ошибке записи в БД удаляется только вновь загруженный файл (никогда
+   * не удаляются уже привязанные вложения).
    */
   public async completeResumableUpload(
     projectId: string,
@@ -442,6 +484,7 @@ export class AttachmentsService implements OnModuleDestroy {
     if (session.expiresAt.getTime() < nowMs) {
       this.uploadSessions.delete(sessionId);
       this.sweepExpiredSessions(nowMs);
+      await this.abortProviderSession(session);
       throw new ValidationException(
         'Сессия загрузки истекла',
         sessionId,
@@ -452,17 +495,48 @@ export class AttachmentsService implements OnModuleDestroy {
     this.uploadSessions.delete(sessionId);
     this.sweepExpiredSessions(nowMs);
 
-    const { provider, credentials } = await this.storage.resolveProviderForStudio(session.studioId);
-    const uploaded = await provider.verifyResumableUpload({
-      expectedFolderId: session.targetFolderId,
-      expectedSizeBytes: session.sizeBytes,
-      fileName: session.fileName,
-      mimeType: session.mimeType,
-      providerFileId: dto.providerFileId,
-      providerSessionId: session.providerSessionId,
-      credentials,
-    });
+    const requestedProviderFileId = dto.providerFileId?.trim() || undefined;
+    if (requestedProviderFileId) {
+      const alreadyBound = await this.repo.existsByProviderFileId(requestedProviderFileId);
+      if (alreadyBound) {
+        await this.abortProviderSession(session);
+        throw new ConflictException(
+          'Файл уже привязан к другому вложению',
+          requestedProviderFileId,
+          ErrorCodes.VALIDATION,
+        );
+      }
+    }
 
+    const { provider, credentials } = await this.storage.resolveProviderForStudio(session.studioId);
+    let uploaded;
+    try {
+      uploaded = await provider.verifyResumableUpload({
+        expectedFolderId: session.targetFolderId,
+        expectedSizeBytes: session.sizeBytes,
+        fileName: session.fileName,
+        mimeType: session.mimeType,
+        providerFileId: requestedProviderFileId,
+        providerSessionId: session.providerSessionId,
+        credentials,
+      });
+    } catch (verifyError: unknown) {
+      await this.abortProviderSession(session);
+      throw verifyError;
+    }
+
+    if (!requestedProviderFileId || uploaded.providerFileId !== requestedProviderFileId) {
+      const alreadyBound = await this.repo.existsByProviderFileId(uploaded.providerFileId);
+      if (alreadyBound) {
+        throw new ConflictException(
+          'Файл уже привязан к другому вложению',
+          uploaded.providerFileId,
+          ErrorCodes.VALIDATION,
+        );
+      }
+    }
+
+    const isNewlyUploaded = true;
     try {
       const record = await this.repo.create({
         projectId,
@@ -480,16 +554,18 @@ export class AttachmentsService implements OnModuleDestroy {
       });
       return this.repo.toDto(record);
     } catch (dbError: unknown) {
-      try {
-        await provider.deleteFile(uploaded.providerFileId, credentials);
-      } catch (cleanupError: unknown) {
-        AppLogger.getInstance().error(
-          `Не удалось откатить загруженный файл ${uploaded.providerFileId} после ошибки БД: ${
-            cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-          }`,
-          AttachmentsService.name,
-          cleanupError instanceof Error ? cleanupError.stack : undefined,
-        );
+      if (isNewlyUploaded) {
+        try {
+          await provider.deleteFile(uploaded.providerFileId, credentials);
+        } catch (cleanupError: unknown) {
+          AppLogger.getInstance().error(
+            `Не удалось откатить загруженный файл ${uploaded.providerFileId} после ошибки БД: ${
+              cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+            }`,
+            AttachmentsService.name,
+            cleanupError instanceof Error ? cleanupError.stack : undefined,
+          );
+        }
       }
       throw dbError;
     }
@@ -510,24 +586,24 @@ export class AttachmentsService implements OnModuleDestroy {
     }
 
     this.uploadSessions.delete(sessionId);
+    await this.abortProviderSession(session);
+  }
 
-    try {
-      const { provider, credentials } = await this.storage.resolveProviderForStudio(
-        session.studioId,
-      );
-      await provider.abortResumableUpload({
-        uploadUrl: session.uploadUrl,
-        providerSessionId: session.providerSessionId,
-        credentials,
-      });
-    } catch (error: unknown) {
-      AppLogger.getInstance().warn(
-        `Не удалось отменить resumable-сессию ${sessionId} у провайдера: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        AttachmentsService.name,
-      );
+  /**
+   * Отменяет все активные resumable-сессии указанной студии (вызывается перед отключением
+   * или заменой подключения Google Диска, чтобы отмена прошла со старыми учётными данными).
+   */
+  public async abortSessionsForStudio(studioId: string): Promise<void> {
+    const targetStudioId = studioId.toLowerCase();
+    const toAbort: IActiveUploadSession[] = [];
+    for (const [id, session] of this.uploadSessions.entries()) {
+      if (session.studioId.toLowerCase() === targetStudioId) {
+        this.uploadSessions.delete(id);
+        toAbort.push(session);
+      }
     }
+
+    await this.abortSessionsBatch(toAbort);
   }
 
   /**
@@ -654,19 +730,37 @@ export class AttachmentsService implements OnModuleDestroy {
       if (canDeleteWholeDriveFolder && googleDriveFolderId && provider.provider === StorageProvider.GOOGLE_DRIVE) {
         await provider.deleteFile(googleDriveFolderId, credentials);
       } else {
-        for (const item of cloudItems) {
-          try {
-            await provider.deleteFile(item.providerFileId, credentials);
-          } catch (fileError: unknown) {
-            AppLogger.getInstance().error(
-              `Не удалось удалить файл ${item.providerFileId} при удалении папки «${folderName}»: ${
-                fileError instanceof Error ? fileError.message : String(fileError)
-              }`,
-              AttachmentsService.name,
-              fileError instanceof Error ? fileError.stack : undefined,
-            );
-          }
+        const itemsToDelete = cloudItems.slice(0, MAX_SYNC_CLOUD_DELETIONS_PER_FOLDER);
+        if (cloudItems.length > MAX_SYNC_CLOUD_DELETIONS_PER_FOLDER) {
+          AppLogger.getInstance().warn(
+            `Папка «${folderName}» содержит ${cloudItems.length} файлов; синхронно удаляются первые ${MAX_SYNC_CLOUD_DELETIONS_PER_FOLDER}`,
+            AttachmentsService.name,
+          );
         }
+
+        let cursor = 0;
+        const workerCount = Math.min(CLOUD_DELETION_CONCURRENCY, itemsToDelete.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (cursor < itemsToDelete.length) {
+              const index = cursor;
+              cursor += 1;
+              const item = itemsToDelete[index];
+              if (!item) continue;
+              try {
+                await provider.deleteFile(item.providerFileId, credentials);
+              } catch (fileError: unknown) {
+                AppLogger.getInstance().error(
+                  `Не удалось удалить файл ${item.providerFileId} при удалении папки «${folderName}»: ${
+                    fileError instanceof Error ? fileError.message : String(fileError)
+                  }`,
+                  AttachmentsService.name,
+                  fileError instanceof Error ? fileError.stack : undefined,
+                );
+              }
+            }
+          }),
+        );
       }
 
       provider.invalidateStudioCache(project.studioId);
@@ -681,12 +775,124 @@ export class AttachmentsService implements OnModuleDestroy {
     }
   }
 
+  private assertSessionCapacity(userId: string): void {
+    if (this.uploadSessions.size >= MAX_GLOBAL_SESSIONS) {
+      throw new ValidationException(
+        'Достигнут общий лимит активных сессий загрузки. Попробуйте позже.',
+        MAX_GLOBAL_SESSIONS,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    let userSessionsCount = 0;
+    for (const active of this.uploadSessions.values()) {
+      if (active.userId === userId) {
+        userSessionsCount += 1;
+      }
+    }
+
+    if (userSessionsCount >= MAX_SESSIONS_PER_USER) {
+      throw new ValidationException(
+        'Превышен лимит одновременных загрузок пользователя',
+        MAX_SESSIONS_PER_USER,
+        ErrorCodes.VALIDATION,
+      );
+    }
+  }
+
   private sweepExpiredSessions(nowMs = Date.now()): void {
+    const expired: IActiveUploadSession[] = [];
     for (const [id, session] of this.uploadSessions.entries()) {
       if (session.expiresAt.getTime() < nowMs) {
         this.uploadSessions.delete(id);
+        expired.push(session);
       }
     }
+    if (expired.length > 0) {
+      void this.abortSessionsBatch(expired);
+    }
+  }
+
+  private async handleBoardEvent(event: BoardEvent): Promise<void> {
+    if (event.type !== 'member.removed' && event.type !== 'access.changed') {
+      return;
+    }
+
+    const payload = event.payload as { userId?: unknown } | null | undefined;
+    const rawUserId = typeof payload?.userId === 'string' ? payload.userId.trim() : '';
+    if (!rawUserId) {
+      return;
+    }
+
+    const targetUserId = rawUserId.toLowerCase();
+    const targetProjectId = event.projectId?.trim().toLowerCase() || null;
+
+    const toAbort: IActiveUploadSession[] = [];
+    for (const [id, session] of this.uploadSessions.entries()) {
+      if (session.userId.toLowerCase() !== targetUserId) {
+        continue;
+      }
+      if (targetProjectId && session.projectId.toLowerCase() !== targetProjectId) {
+        continue;
+      }
+      this.uploadSessions.delete(id);
+      toAbort.push(session);
+    }
+
+    await this.abortSessionsBatch(toAbort);
+  }
+
+  private async abortProviderSession(session: IActiveUploadSession): Promise<void> {
+    await this.abortSessionsBatch([session]);
+  }
+
+  private async abortSessionsBatch(sessions: readonly IActiveUploadSession[]): Promise<void> {
+    if (sessions.length === 0) {
+      return;
+    }
+
+    const byStudio = new Map<string, IActiveUploadSession[]>();
+    for (const session of sessions) {
+      const list = byStudio.get(session.studioId) ?? [];
+      list.push(session);
+      byStudio.set(session.studioId, list);
+    }
+
+    await Promise.all(
+      [...byStudio.entries()].map(async ([studioId, studioSessions]) => {
+        let resolved: IResolvedStorageProvider;
+        try {
+          resolved = await this.storage.resolveProviderForStudio(studioId);
+        } catch (error: unknown) {
+          AppLogger.getInstance().warn(
+            `Не удалось получить провайдера для отмены resumable-сессий студии ${studioId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            AttachmentsService.name,
+          );
+          return;
+        }
+
+        await Promise.all(
+          studioSessions.map(async (session) => {
+            try {
+              await resolved.provider.abortResumableUpload({
+                uploadUrl: session.uploadUrl,
+                providerSessionId: session.providerSessionId,
+                credentials: resolved.credentials,
+              });
+            } catch (error: unknown) {
+              AppLogger.getInstance().warn(
+                `Не удалось отменить resumable-сессию ${session.sessionId} у провайдера: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+                AttachmentsService.name,
+              );
+            }
+          }),
+        );
+      }),
+    );
   }
 
   private resolveClientOrigin(clientOrigin?: string): string {

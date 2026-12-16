@@ -45,10 +45,11 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('loadConfig (шифрование и хранилище)', () => {
-  it('использует jwtAccessSecret как encryptionKey по умолчанию и задаёт лимит 50 МБ', () => {
+  it('выводит encryptionKey через HKDF от jwtAccessSecret в dev и задаёт лимит 50 МБ', () => {
     const config = loadConfig(VALID_ENV);
 
-    expect(config.encryptionKey).toBe(VALID_ENV.JWT_ACCESS_SECRET);
+    expect(config.encryptionKey).not.toBe(VALID_ENV.JWT_ACCESS_SECRET);
+    expect(config.encryptionKey).toMatch(/^[a-f0-9]{64}$/);
     expect(config.storageMaxUploadBytes).toBe(50 * 1024 * 1024);
     expect(config.googleDrive).toBeNull();
   });
@@ -840,7 +841,7 @@ describe('GoogleDriveStorageProvider', () => {
 
     const [verifyUrl] = fetchSpy.mock.calls[1] as [string, RequestInit];
     expect(verifyUrl).toBe(
-      'https://www.googleapis.com/drive/v3/files/drive-file-900?fields=id,name,size,webViewLink,parents,trashed',
+      'https://www.googleapis.com/drive/v3/files/drive-file-900?fields=id,name,size,mimeType,parents,trashed,webViewLink',
     );
 
     // Несовпадение родительской папки → ValidationException.

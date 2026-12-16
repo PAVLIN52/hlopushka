@@ -5,7 +5,12 @@ import { Inject, Injectable } from '@nestjs/common';
 import { CalendarSubscriptionDto, Stage, STAGE_LABELS } from '@hlopushka/shared';
 
 import { ErrorCodes, NotFoundException } from '@/core/exceptions';
-import { CalendarExporter, ICalendarVEvent, IcsFeedExportStrategy } from '@/core/patterns/strategy';
+import {
+  CalendarExporter,
+  ICalendarVEvent,
+  IcsFeedExportStrategy,
+  normalizeIcsSingleLine,
+} from '@/core/patterns/strategy';
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
 
@@ -89,7 +94,7 @@ export class CalendarService {
     ];
 
     return this.exporter.build({
-      calendarName: `Хлопушка — ${user.name}`,
+      calendarName: normalizeIcsSingleLine(`Хлопушка — ${user.name}`),
       method: 'PUBLISH',
       events: vEvents,
     });
@@ -102,9 +107,9 @@ export class CalendarService {
   private mapEventToVEvent(event: ICalendarFeedEvent): ICalendarVEvent {
     return {
       uid: `event-${event.id}@hlopushka`,
-      summary: `[${event.project.title}] ${event.title}`,
+      summary: normalizeIcsSingleLine(`[${event.project.title}] ${event.title}`),
       description: event.description,
-      location: event.location,
+      location: event.location ? normalizeIcsSingleLine(event.location) : event.location,
       startAt: event.startAt,
       endAt: event.endAt,
       allDay: event.allDay,
@@ -121,7 +126,7 @@ export class CalendarService {
 
     return {
       uid: `task-${task.id}@hlopushka`,
-      summary: `[Дедлайн · ${task.project.title}] ${task.title}`,
+      summary: normalizeIcsSingleLine(`[Дедлайн · ${task.project.title}] ${task.title}`),
       description,
       startAt: task.deadline,
       endAt: new Date(task.deadline.getTime() + TASK_DEADLINE_DURATION_MS),
@@ -134,7 +139,7 @@ export class CalendarService {
   private mapProjectDueToVEvent(project: ICalendarFeedProjectDue): ICalendarVEvent {
     return {
       uid: `project-due-${project.id}@hlopushka`,
-      summary: `[Сдача проекта] ${project.title}`,
+      summary: normalizeIcsSingleLine(`[Сдача проекта] ${project.title}`),
       description: `Дата сдачи проекта «${project.title}»`,
       startAt: project.dueDate,
       endAt: project.dueDate,

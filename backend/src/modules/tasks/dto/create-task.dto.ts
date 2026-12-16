@@ -6,6 +6,7 @@ import {
   IsUUID,
   Length,
   Matches,
+  MaxLength,
   ValidateIf,
 } from 'class-validator';
 
@@ -23,6 +24,7 @@ export class CreateTaskDto implements CreateTaskContract {
   @Transform(trimTaskTitle)
   @IsString({ message: 'Название должно быть строкой' })
   @Length(1, 200, { message: 'Название должно содержать от 1 до 200 символов' })
+  @Matches(/^[^\r\n]*$/, { message: 'Название не должно содержать переносы строк' })
   public title: string;
 
   @IsEnum(TaskType, { message: 'Некорректный тип задачи' })
@@ -38,6 +40,7 @@ export class CreateTaskDto implements CreateTaskContract {
 
   @ValidateIf((dto: CreateTaskDto) => dto.description !== undefined)
   @IsString({ message: 'Описание должно быть строкой' })
+  @MaxLength(10_000, { message: 'Описание должно содержать не более 10000 символов' })
   public description?: string;
 
   @ValidateIf((dto: CreateTaskDto) => dto.assigneeId !== undefined)

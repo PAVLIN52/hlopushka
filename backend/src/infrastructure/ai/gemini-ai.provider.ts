@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 
 import { AppLogger } from '@/core/patterns/singleton';
 import {
-  buildAiAnalysisPrompt,
+  buildAiAnalysisSystemPrompt,
+  buildAiAnalysisUserPrompt,
   FallbackHeuristicAiAnalyzer,
   IAiMediaPart,
   IAiMessageAnalysisInput,
@@ -104,7 +105,8 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
   public async analyze(input: IAiMessageAnalysisInput): Promise<IAiMessageAnalysisResult> {
     const fallbackResult = await this.fallback.analyze(input);
     const rawText = await this.requestGenerateContent(
-      buildAiAnalysisPrompt(input),
+      buildAiAnalysisSystemPrompt(),
+      buildAiAnalysisUserPrompt(input),
       input.mediaParts,
     );
 
@@ -126,11 +128,12 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
   }
 
   private async requestGenerateContent(
-    prompt: string,
+    systemPrompt: string,
+    userPrompt: string,
     mediaParts?: readonly IAiMediaPart[],
   ): Promise<string | null> {
     const endpoint = this.buildEndpointUrl();
-    const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+    const parts: Array<Record<string, unknown>> = [{ text: userPrompt }];
     for (const media of mediaParts ?? []) {
       if (media.mimeType && media.dataBase64) {
         parts.push({
@@ -143,6 +146,9 @@ export class GeminiAiProvider implements IAiMessageAnalyzer {
     }
 
     const requestBody = JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemPrompt }],
+      },
       contents: [
         {
           role: 'user',

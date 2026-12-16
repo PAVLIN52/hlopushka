@@ -8,7 +8,9 @@ import {
   Param,
   Patch,
   Post,
+  UseGuards,
 } from '@nestjs/common';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 
 import {
   ProjectAction,
@@ -30,6 +32,7 @@ const CHAT_LINK_ID = new UuidPipe(
   'Привязанный чат Telegram не найден',
   ErrorCodes.TELEGRAM_CHAT_NOT_FOUND,
 );
+const LINK_CODE_THROTTLE_LIMIT = process.env.NODE_ENV === 'test' ? 100 : 10;
 
 /**
  * Защищённые JWT HTTP-эндпоинты управления личной привязкой Telegram
@@ -47,6 +50,8 @@ export class TelegramController {
   }
 
   @Post('telegram/me/link-code')
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { ttl: 60_000, limit: LINK_CODE_THROTTLE_LIMIT } })
   public async createUserLinkCode(
     @CurrentUser() user: AuthenticatedUser,
   ): Promise<TelegramLinkCodeDto> {
@@ -77,6 +82,8 @@ export class TelegramController {
 
   @Post('studios/:studioId/telegram/link-code')
   @StudioAccess(ProjectAction.MANAGE)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { ttl: 60_000, limit: LINK_CODE_THROTTLE_LIMIT } })
   public async createStudioChatLinkCode(
     @Param('studioId') studioId: string,
     @CurrentUser() user: AuthenticatedUser,

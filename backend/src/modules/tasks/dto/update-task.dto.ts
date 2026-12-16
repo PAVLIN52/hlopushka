@@ -9,6 +9,7 @@ import {
   Length,
   Matches,
   Max,
+  MaxLength,
   Min,
   ValidateIf,
 } from 'class-validator';
@@ -28,6 +29,7 @@ export class UpdateTaskDto implements UpdateTaskContract {
   @Transform(trimTaskTitle)
   @IsString({ message: 'Название должно быть строкой' })
   @Length(1, 200, { message: 'Название должно содержать от 1 до 200 символов' })
+  @Matches(/^[^\r\n]*$/, { message: 'Название не должно содержать переносы строк' })
   public title?: string;
 
   @ValidateIf((dto: UpdateTaskDto) => dto.type !== undefined)
@@ -40,6 +42,7 @@ export class UpdateTaskDto implements UpdateTaskContract {
 
   @IsOptional()
   @IsString({ message: 'Описание должно быть строкой' })
+  @MaxLength(10_000, { message: 'Описание должно содержать не более 10000 символов' })
   public description?: string | null;
 
   @IsOptional()

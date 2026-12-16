@@ -13,7 +13,13 @@ import {
 } from './calendar-invite-sender.interface';
 import { MailModule } from './mail.module';
 import { NoopCalendarInviteSender } from './noop-calendar-invite.sender';
-import { SmtpCalendarInviteSender } from './smtp-calendar-invite.sender';
+import {
+  MAX_RECIPIENTS,
+  SMTP_CONNECTION_TIMEOUT_MS,
+  SMTP_GREETING_TIMEOUT_MS,
+  SMTP_SOCKET_TIMEOUT_MS,
+  SmtpCalendarInviteSender,
+} from './smtp-calendar-invite.sender';
 
 const VALID_ENV: NodeJS.ProcessEnv = {
   DATABASE_URL: 'postgresql://hlopushka:hlopushka@localhost:5432/hlopushka',
@@ -164,6 +170,23 @@ describe('NoopCalendarInviteSender', () => {
 
     expect(logs).toHaveLength(0);
   });
+
+  it('удаляет управляющие символы и ANSI-последовательности из темы письма перед логированием', async () => {
+    const sender = new NoopCalendarInviteSender();
+
+    await sender.sendInvite({
+      ...SAMPLE_EMAIL,
+      subject: 'Смена\r\n[ERROR] Подделка\u001b[31mRED\u001b[0m\u0007',
+    });
+
+    expect(logs).toHaveLength(1);
+    const line = logs[0]!.line;
+    expect(line).not.toContain('\r');
+    expect(line).not.toContain('\n');
+    expect(line).not.toContain('\u001b');
+    expect(line).not.toContain('\u0007');
+    expect(line).toContain('Смена [ERROR] ПодделкаRED');
+  });
 });
 
 describe('SmtpCalendarInviteSender', () => {
@@ -201,6 +224,10 @@ describe('SmtpCalendarInviteSender', () => {
       host: smtpConfig.host,
       port: smtpConfig.port,
       secure: smtpConfig.secure,
+      requireTLS: true,
+      connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+      greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
+      socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
       auth: { user: smtpConfig.user, pass: smtpConfig.pass },
     });
 
@@ -243,7 +270,72 @@ describe('SmtpCalendarInviteSender', () => {
       host: 'localhost',
       port: 1025,
       secure: false,
+      requireTLS: true,
+      connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+      greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
+      socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
     });
+    sender.dispose();
+  });
+
+  it('устанавливает requireTLS: false при secure: true', () => {
+    const sender = new SmtpCalendarInviteSender({
+      host: 'smtp.secure.local',
+      port: 465,
+      secure: true,
+      from: smtpConfig.from,
+    });
+
+    expect(createTransportSpy).toHaveBeenCalledWith({
+      host: 'smtp.secure.local',
+      port: 465,
+      secure: true,
+      requireTLS: false,
+      connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+      greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
+      socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
+    });
+    sender.dispose();
+  });
+
+  it('ограничивает число получателей в одном вызове до MAX_RECIPIENTS с предупреждением', async () => {
+    const sender = new SmtpCalendarInviteSender(smtpConfig);
+    const manyRecipients = Array.from({ length: MAX_RECIPIENTS + 12 }, (_, idx) => ({
+      name: `Участник ${idx}`,
+      email: `user-${idx}@hlopushka.local`,
+    }));
+
+    await sender.sendInvite({ ...SAMPLE_EMAIL, to: manyRecipients });
+
+    expect(mockTransport.sendMail).toHaveBeenCalledTimes(MAX_RECIPIENTS);
+    expect(logs.some((l) => l.level === 'WARN' && l.line.includes('Превышен лимит получателей'))).toBe(
+      true,
+    );
+    sender.dispose();
+  });
+
+  it('применяет скользящее окно лимитов отправки (на получателя и глобально)', async () => {
+    const sender = new SmtpCalendarInviteSender(smtpConfig, {
+      windowMs: 60_000,
+      globalLimit: 3,
+      perRecipientLimit: 2,
+    });
+
+    await sender.sendInvite({
+      ...SAMPLE_EMAIL,
+      to: [
+        { name: 'Аня', email: 'anya@hlopushka.local' },
+        { name: 'Аня', email: 'anya@hlopushka.local' },
+        { name: 'Аня', email: 'anya@hlopushka.local' },
+        { name: 'Боря', email: 'borya@hlopushka.local' },
+        { name: 'Вера', email: 'vera@hlopushka.local' },
+      ],
+    });
+
+    // Аня получила 2 (3-й пропущен по perRecipientLimit), Боря получил 1 (итого 3 = globalLimit), Вера пропущена.
+    expect(mockTransport.sendMail).toHaveBeenCalledTimes(3);
+    expect(logs.some((l) => l.level === 'WARN' && l.line.includes('anya@hlopushka.local'))).toBe(true);
+    expect(logs.some((l) => l.level === 'WARN' && l.line.includes('глобальный лимит'))).toBe(true);
     sender.dispose();
   });
 

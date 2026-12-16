@@ -12,6 +12,7 @@ import {
   Query,
   Res,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { Response } from 'express';
 
 import { ProjectAction, ProjectEventDto } from '@hlopushka/shared';
@@ -31,6 +32,13 @@ import { EventsService } from './events.service';
 const PROJECT_ID = new UuidPipe('Проект не найден', ErrorCodes.PROJECT_NOT_FOUND);
 const EVENT_ID = new UuidPipe('Событие не найдено', ErrorCodes.EVENT_NOT_FOUND);
 
+const EVENT_MUTATION_THROTTLE = {
+  default: {
+    ttl: 60_000,
+    limit: process.env.NODE_ENV === 'test' ? 200 : 20,
+  },
+} as const;
+
 /** HTTP-эндпоинты смен/событий проекта, RSVP-ответов и скачивания `.ics`-приглашений. */
 @Controller('projects/:id/events')
 export class EventsController {
@@ -46,6 +54,7 @@ export class EventsController {
   }
 
   @Post()
+  @Throttle(EVENT_MUTATION_THROTTLE)
   @ProjectAccess(ProjectAction.MANAGE)
   @HttpCode(HttpStatus.CREATED)
   public async create(
@@ -57,6 +66,7 @@ export class EventsController {
   }
 
   @Patch(':eventId')
+  @Throttle(EVENT_MUTATION_THROTTLE)
   @ProjectAccess(ProjectAction.MANAGE)
   public async update(
     @Param('id', PROJECT_ID) projectId: string,
@@ -67,6 +77,7 @@ export class EventsController {
   }
 
   @Delete(':eventId')
+  @Throttle(EVENT_MUTATION_THROTTLE)
   @ProjectAccess(ProjectAction.MANAGE)
   @HttpCode(HttpStatus.NO_CONTENT)
   public async delete(

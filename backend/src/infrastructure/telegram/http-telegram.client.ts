@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { sep } from 'node:path';
 
 import { CustomException, ErrorCodes } from '@/core/exceptions';
 import { AppLogger } from '@/core/patterns/singleton';
@@ -10,14 +11,24 @@ import {
   IEditTelegramMessageInput,
   ISendTelegramMessageInput,
   ITelegramClient,
+  ITelegramDownloadFileOptions,
   ITelegramUpdate,
 } from './telegram-client.interface';
 
 const LOG_CONTEXT = 'Telegram';
 const DEFAULT_POLL_TIMEOUT_SECONDS = 20;
+const POLL_TIMEOUT_BUFFER_SECONDS = 15;
+const API_REQUEST_TIMEOUT_MS = 20_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const ALLOWED_UPDATES: readonly string[] = ['message', 'callback_query'];
 const MESSAGE_NOT_MODIFIED_MARKER = 'message is not modified';
 const REDACTED_TOKEN = '[REDACTED]';
+
+/** Конфигурация `HttpTelegramClient` с поддержкой опционального каталога локального Bot API Server. */
+export interface IHttpTelegramClientConfig extends ITelegramConfig {
+  readonly localDataDir?: string | null;
+}
 
 interface ITelegramApiEnvelope<T> {
   readonly ok: boolean;
@@ -47,6 +58,16 @@ interface ITelegramRawResponse<T> {
   readonly envelope: ITelegramApiEnvelope<T> | null;
 }
 
+/** Проверяет, является ли ошибка файловой системы ошибкой отсутствия файла (`ENOENT`). */
+function isEnoentError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
 /**
  * HTTP-адаптер Telegram Bot API (паттерн «Адаптер», принцип V конституции).
  *
@@ -60,6 +81,8 @@ export class HttpTelegramClient implements ITelegramClient {
 
   private readonly apiBaseUrl: string;
 
+  private readonly localDataDir: string | null;
+
   private cachedUsername: string | null = null;
 
   private usernameResolved = false;
@@ -67,8 +90,10 @@ export class HttpTelegramClient implements ITelegramClient {
   /**
    * @param telegramConfig проверенная конфигурация Telegram-бота из `AppConfig`
    */
-  constructor(private readonly telegramConfig: ITelegramConfig) {
+  constructor(private readonly telegramConfig: IHttpTelegramClientConfig) {
     this.apiBaseUrl = telegramConfig.apiBaseUrl.replace(/\/+$/, '');
+    const trimmedDir = telegramConfig.localDataDir?.trim();
+    this.localDataDir = trimmedDir && trimmedDir.length > 0 ? trimmedDir : null;
   }
 
   /** Возвращает `true`, так как клиент настроен реальным токеном бота. */
@@ -129,35 +154,59 @@ export class HttpTelegramClient implements ITelegramClient {
   }
 
   /**
-   * Скачивает файл по `file_id` через `getFile`.
+   * Скачивает файл по `file_id` через `getFile` с жёстким ограничением размера `maxBytes`.
    *
-   * При работе с Local Bot API Server и общим томом сначала пытается прочитать
-   * абсолютный локальный путь напрямую с диска (файлы до 2 ГБ), а при его
-   * отсутствии скачивает файл по HTTP с `apiBaseUrl`.
+   * Чтение с локального диска выполняется ТОЛЬКО при явно настроенном `localDataDir`
+   * и после канонизации пути через `realpath` (защита от обхода каталога и симлинков).
+   * По HTTP загрузка идёт потоком с контролем `Content-Length`, таймаутом и немедленным
+   * прерыванием при превышении `maxBytes`.
    */
-  public async downloadFile(fileId: string): Promise<IDownloadedTelegramFile> {
-    const fileInfo = await this.callApi<ITelegramGetFileResult>('getFile', { file_id: fileId });
+  public async downloadFile(
+    fileId: string,
+    options?: ITelegramDownloadFileOptions,
+  ): Promise<IDownloadedTelegramFile> {
+    const maxBytes =
+      options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+        ? Math.floor(options.maxBytes)
+        : DEFAULT_MAX_DOWNLOAD_BYTES;
+
+    const fileInfo = await this.callApi<ITelegramGetFileResult>(
+      'getFile',
+      { file_id: fileId },
+      options?.signal,
+    );
     const filePath = fileInfo.file_path?.trim();
     if (!filePath) {
       this.logger.error('Telegram Bot API getFile не вернул file_path', LOG_CONTEXT);
       throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
     }
 
-    if (filePath.startsWith('/')) {
-      try {
-        const localBuffer = await readFile(filePath);
-        return { buffer: localBuffer, sizeBytes: localBuffer.length };
-      } catch {
-        // Локальный файл недоступен в текущем окружении — выполняем HTTP-скачивание.
+    if (typeof fileInfo.file_size === 'number' && fileInfo.file_size > maxBytes) {
+      this.logger.warn(
+        `Файл Telegram ${fileId} превышает лимит размера (${fileInfo.file_size} > ${maxBytes} Б)`,
+        LOG_CONTEXT,
+      );
+      throw new CustomException(
+        'Размер файла Telegram превышает допустимый лимит',
+        fileInfo.file_size,
+        ErrorCodes.FILE_TOO_LARGE,
+      );
+    }
+
+    if (this.localDataDir !== null && filePath.startsWith('/')) {
+      const localFile = await this.tryReadLocalTelegramFile(filePath, maxBytes);
+      if (localFile !== null) {
+        return localFile;
       }
     }
 
     const normalizedPath = filePath.replace(/^\/+/, '');
     const downloadUrl = `${this.apiBaseUrl}/file/bot${this.telegramConfig.botToken}/${normalizedPath}`;
+    const signal = this.buildTimeoutSignal(DOWNLOAD_TIMEOUT_MS, options?.signal);
 
     let response: Response;
     try {
-      response = await fetch(downloadUrl, { method: 'GET' });
+      response = await fetch(downloadUrl, { method: 'GET', signal });
     } catch (error: unknown) {
       const safeReason = this.sanitize(error instanceof Error ? error.message : 'Сетевая ошибка');
       this.logger.error(`Сбой сети при скачивании файла Telegram: ${safeReason}`, LOG_CONTEXT);
@@ -165,6 +214,7 @@ export class HttpTelegramClient implements ITelegramClient {
     }
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       this.logger.error(
         `Ошибка скачивания файла Telegram: HTTP ${response.status}`,
         LOG_CONTEXT,
@@ -172,15 +222,24 @@ export class HttpTelegramClient implements ITelegramClient {
       throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
     }
 
-    try {
-      const arrayBuffer = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      return { buffer, sizeBytes: buffer.length };
-    } catch (error: unknown) {
-      const safeReason = this.sanitize(error instanceof Error ? error.message : 'Ошибка чтения потока');
-      this.logger.error(`Ошибка чтения тела файла Telegram: ${safeReason}`, LOG_CONTEXT);
-      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    const rawContentLength = response.headers?.get('content-length');
+    if (rawContentLength) {
+      const contentLength = Number(rawContentLength);
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        this.logger.warn(
+          `Content-Length файла Telegram превышает лимит (${contentLength} > ${maxBytes} Б)`,
+          LOG_CONTEXT,
+        );
+        throw new CustomException(
+          'Размер файла Telegram превышает допустимый лимит',
+          contentLength,
+          ErrorCodes.FILE_TOO_LARGE,
+        );
+      }
     }
+
+    return this.readResponseWithLimit(response, maxBytes);
   }
 
   /** Возвращает закэшированный username бота или запрашивает его через `getMe`. */
@@ -207,14 +266,186 @@ export class HttpTelegramClient implements ITelegramClient {
     timeoutSeconds?: number,
     signal?: AbortSignal,
   ): Promise<ITelegramUpdate[]> {
+    const effectivePollSeconds = timeoutSeconds ?? DEFAULT_POLL_TIMEOUT_SECONDS;
     const payload: Record<string, unknown> = {
       ...(offset !== undefined ? { offset } : {}),
-      timeout: timeoutSeconds ?? DEFAULT_POLL_TIMEOUT_SECONDS,
+      timeout: effectivePollSeconds,
       allowed_updates: ALLOWED_UPDATES,
     };
+    const requestTimeoutMs = (effectivePollSeconds + POLL_TIMEOUT_BUFFER_SECONDS) * 1000;
 
-    const updates = await this.callApi<ITelegramUpdate[]>('getUpdates', payload, signal);
+    const updates = await this.callApi<ITelegramUpdate[]>(
+      'getUpdates',
+      payload,
+      signal,
+      requestTimeoutMs,
+    );
     return Array.isArray(updates) ? updates : [];
+  }
+
+  /** Безопасно читает локальный файл Local Bot API Server строго внутри `localDataDir`. */
+  private async tryReadLocalTelegramFile(
+    filePath: string,
+    maxBytes: number,
+  ): Promise<IDownloadedTelegramFile | null> {
+    if (!this.localDataDir) return null;
+
+    let realBaseDir: string;
+    try {
+      realBaseDir = await realpath(this.localDataDir);
+    } catch (error: unknown) {
+      const safeReason = this.sanitize(error instanceof Error ? error.message : 'Ошибка каталога');
+      this.logger.error(
+        `Не удалось разрешить TELEGRAM_LOCAL_DATA_DIR: ${safeReason}`,
+        LOG_CONTEXT,
+      );
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+
+    let realFilePath: string;
+    try {
+      realFilePath = await realpath(filePath);
+    } catch (error: unknown) {
+      if (isEnoentError(error)) {
+        return null;
+      }
+      const safeReason = this.sanitize(error instanceof Error ? error.message : 'Ошибка доступа');
+      this.logger.error(`Ошибка проверки локального файла Telegram: ${safeReason}`, LOG_CONTEXT);
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+
+    const basePrefix = realBaseDir.endsWith(sep) ? realBaseDir : `${realBaseDir}${sep}`;
+    if (!realFilePath.startsWith(basePrefix)) {
+      this.logger.warn(
+        'Отклонён локальный file_path Telegram вне разрешённого каталога localDataDir',
+        LOG_CONTEXT,
+      );
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+
+    let fileStat;
+    try {
+      fileStat = await stat(realFilePath);
+    } catch (error: unknown) {
+      if (isEnoentError(error)) {
+        return null;
+      }
+      const safeReason = this.sanitize(error instanceof Error ? error.message : 'Ошибка stat');
+      this.logger.error(`Ошибка stat локального файла Telegram: ${safeReason}`, LOG_CONTEXT);
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+
+    if (!fileStat.isFile()) {
+      this.logger.warn('Локальный file_path Telegram не является обычным файлом', LOG_CONTEXT);
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+
+    if (fileStat.size > maxBytes) {
+      this.logger.warn(
+        `Локальный файл Telegram превышает лимит размера (${fileStat.size} > ${maxBytes} Б)`,
+        LOG_CONTEXT,
+      );
+      throw new CustomException(
+        'Размер файла Telegram превышает допустимый лимит',
+        fileStat.size,
+        ErrorCodes.FILE_TOO_LARGE,
+      );
+    }
+
+    const localBuffer = await readFile(realFilePath);
+    if (localBuffer.length > maxBytes) {
+      throw new CustomException(
+        'Размер файла Telegram превышает допустимый лимит',
+        localBuffer.length,
+        ErrorCodes.FILE_TOO_LARGE,
+      );
+    }
+
+    return { buffer: localBuffer, sizeBytes: localBuffer.length };
+  }
+
+  /** Потоково читает тело HTTP-ответа, немедленно прерывая чтение при превышении `maxBytes`. */
+  private async readResponseWithLimit(
+    response: Response,
+    maxBytes: number,
+  ): Promise<IDownloadedTelegramFile> {
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            this.logger.warn(
+              `Поток файла Telegram превысил лимит размера (${totalBytes} > ${maxBytes} Б)`,
+              LOG_CONTEXT,
+            );
+            throw new CustomException(
+              'Размер файла Telegram превышает допустимый лимит',
+              totalBytes,
+              ErrorCodes.FILE_TOO_LARGE,
+            );
+          }
+
+          chunks.push(value);
+        }
+      } catch (error: unknown) {
+        if (error instanceof CustomException) {
+          throw error;
+        }
+        await reader.cancel().catch(() => undefined);
+        const safeReason = this.sanitize(
+          error instanceof Error ? error.message : 'Ошибка чтения потока',
+        );
+        this.logger.error(`Ошибка чтения тела файла Telegram: ${safeReason}`, LOG_CONTEXT);
+        throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+      }
+
+      const buffer = Buffer.concat(chunks, totalBytes);
+      return { buffer, sizeBytes: buffer.length };
+    }
+
+    try {
+      const arrayBuffer = await response.arrayBuffer();
+      if (arrayBuffer.byteLength > maxBytes) {
+        this.logger.warn(
+          `Тело файла Telegram превысило лимит размера (${arrayBuffer.byteLength} > ${maxBytes} Б)`,
+          LOG_CONTEXT,
+        );
+        throw new CustomException(
+          'Размер файла Telegram превышает допустимый лимит',
+          arrayBuffer.byteLength,
+          ErrorCodes.FILE_TOO_LARGE,
+        );
+      }
+      const buffer = Buffer.from(arrayBuffer);
+      return { buffer, sizeBytes: buffer.length };
+    } catch (error: unknown) {
+      if (error instanceof CustomException) {
+        throw error;
+      }
+      const safeReason = this.sanitize(
+        error instanceof Error ? error.message : 'Ошибка чтения потока',
+      );
+      this.logger.error(`Ошибка чтения тела файла Telegram: ${safeReason}`, LOG_CONTEXT);
+      throw new CustomException('Ошибка Telegram Bot API', null, ErrorCodes.INTERNAL);
+    }
+  }
+
+  /** Объединяет таймаут запроса и опциональный `AbortSignal` вызывающей стороны. */
+  private buildTimeoutSignal(timeoutMs: number, callerSignal?: AbortSignal): AbortSignal {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    if (!callerSignal) {
+      return timeoutSignal;
+    }
+    return AbortSignal.any([callerSignal, timeoutSignal]);
   }
 
   /** Выполняет POST-запрос к методу Telegram Bot API и проверяет статус ответа. */
@@ -222,8 +453,9 @@ export class HttpTelegramClient implements ITelegramClient {
     method: string,
     payload?: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs: number = API_REQUEST_TIMEOUT_MS,
   ): Promise<T> {
-    const raw = await this.requestApi<T>(method, payload, signal);
+    const raw = await this.requestApi<T>(method, payload, signal, timeoutMs);
     if (!raw.httpOk || !raw.envelope || !raw.envelope.ok) {
       this.throwApiError(method, raw.status, raw.envelope?.description);
     }
@@ -236,8 +468,10 @@ export class HttpTelegramClient implements ITelegramClient {
     method: string,
     payload?: Record<string, unknown>,
     signal?: AbortSignal,
+    timeoutMs: number = API_REQUEST_TIMEOUT_MS,
   ): Promise<ITelegramRawResponse<T>> {
     const url = `${this.apiBaseUrl}/bot${this.telegramConfig.botToken}/${method}`;
+    const effectiveSignal = this.buildTimeoutSignal(timeoutMs, signal);
 
     let response: Response;
     try {
@@ -245,7 +479,7 @@ export class HttpTelegramClient implements ITelegramClient {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload ?? {}),
-        ...(signal ? { signal } : {}),
+        signal: effectiveSignal,
       });
     } catch (error: unknown) {
       const safeReason = this.sanitize(error instanceof Error ? error.message : 'Сетевая ошибка');

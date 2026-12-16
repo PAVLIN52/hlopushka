@@ -21,5 +21,6 @@ export function applyTestEnv(): void {
   process.env.DATABASE_URL = databaseUrl;
   process.env.JWT_ACCESS_SECRET ??= 'test-access-secret-0123456789abcdefghijkl';
   process.env.JWT_REFRESH_SECRET ??= 'test-refresh-secret-0123456789abcdefghijk';
+  process.env.TELEGRAM_POLLING_ENABLED = 'false';
   process.env.NODE_ENV = 'test';
 }

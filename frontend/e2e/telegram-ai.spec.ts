@@ -37,6 +37,9 @@ test.describe('Инкремент 004 — Telegram-бот и ИИ-анализ (
 
     await expect(userCard).toBeVisible();
     await expect(geminiCard).toBeVisible();
+    await expect(geminiCard.getByTestId('gemini-byok-form')).toBeVisible();
+    await expect(geminiCard.getByTestId('gemini-api-key-input')).toBeVisible();
+    await expect(geminiCard.getByTestId('gemini-model-select')).toBeVisible();
 
     // 1. Аня генерирует одноразовый код личной привязки и подтверждает его через webhook.
     await userCard.getByTestId('telegram-user-link-button').click();
@@ -84,6 +87,7 @@ test.describe('Инкремент 004 — Telegram-бот и ИИ-анализ (
 
     await expect(memberPage.getByTestId('telegram-user-link-button')).toBeVisible();
     await expect(memberPage.getByTestId('gemini-ai-card')).toBeVisible();
+    await expect(memberPage.getByTestId('gemini-byok-form')).toHaveCount(0);
 
     await memberContext.close();
   });

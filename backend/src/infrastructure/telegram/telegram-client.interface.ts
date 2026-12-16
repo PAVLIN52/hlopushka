@@ -88,6 +88,12 @@ export interface ITelegramStoredFileDescriptor {
   readonly fileSize: number;
 }
 
+/** Опции скачивания файла из Telegram Bot API (ограничение размера и отмена). */
+export interface ITelegramDownloadFileOptions {
+  readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
+}
+
 /** Результат скачивания файла из Telegram Bot API (или Local Bot API Server). */
 export interface IDownloadedTelegramFile {
   readonly buffer: Buffer;
@@ -126,7 +132,10 @@ export interface ITelegramClient {
   /** Отвечает на нажатие inline-кнопки, снимая спиннер в клиенте Telegram. */
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void>;
   /** Скачивает файл по `file_id` через `getFile` (облачный или Local Bot API Server). */
-  downloadFile(fileId: string): Promise<IDownloadedTelegramFile>;
+  downloadFile(
+    fileId: string,
+    options?: ITelegramDownloadFileOptions,
+  ): Promise<IDownloadedTelegramFile>;
   /** Возвращает username бота через `getMe` (если не задан в `.env`). */
   getBotUsername(): Promise<string | null>;
   /** Получает новые апдейты через long polling (`getUpdates`). */
