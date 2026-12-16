@@ -8,6 +8,7 @@ import { RealtimeModule } from '@/infrastructure/realtime/realtime.module';
 import { StorageInfraModule } from '@/infrastructure/storage/storage-infra.module';
 import { TelegramInfraModule } from '@/infrastructure/telegram/telegram-infra.module';
 
+import { AiModule } from '@/modules/ai/ai.module';
 import { AttachmentsModule } from '@/modules/attachments/attachments.module';
 import { AuthModule } from '@/modules/auth/auth.module';
 import { BoardsModule } from '@/modules/boards/boards.module';
@@ -41,6 +42,7 @@ import { UsersModule } from '@/modules/users/users.module';
     EventsModule,
     CalendarModule,
     StorageModule,
+    AiModule,
     InboxModule,
     AttachmentsModule,
     TelegramModule,
