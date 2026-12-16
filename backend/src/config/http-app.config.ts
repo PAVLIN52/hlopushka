@@ -48,11 +48,10 @@ export function createCsrfProtectionMiddleware(
       return;
     }
 
-    const path = req.path;
+    const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '');
     if (
-      path === TELEGRAM_WEBHOOK_PATH ||
-      path === `${TELEGRAM_WEBHOOK_PATH}/` ||
-      (method === 'PUT' && path.startsWith(DEV_UPLOAD_PREFIX))
+      normalizedPath === TELEGRAM_WEBHOOK_PATH ||
+      (method === 'PUT' && normalizedPath.startsWith(DEV_UPLOAD_PREFIX))
     ) {
       next();
       return;
@@ -60,7 +59,7 @@ export function createCsrfProtectionMiddleware(
 
     const cookies = req.cookies as Record<string, unknown> | undefined;
     const hasAuthCookie = Boolean(cookies?.access_token || cookies?.refresh_token);
-    if (!hasAuthCookie && !AUTH_ENTRY_PATHS.has(path)) {
+    if (!hasAuthCookie && !AUTH_ENTRY_PATHS.has(normalizedPath)) {
       next();
       return;
     }

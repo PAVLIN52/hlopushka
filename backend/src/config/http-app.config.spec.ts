@@ -111,6 +111,14 @@ describe('createCsrfProtectionMiddleware', () => {
     });
     expect(resRegister.nextCalled).toBe(false);
     expect(resRegister.statusCode).toBe(403);
+
+    const resLoginCaseAndSlash = runMiddleware(prodMiddleware, {
+      method: 'POST',
+      path: '/api/auth/LOGIN/',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    });
+    expect(resLoginCaseAndSlash.nextCalled).toBe(false);
+    expect(resLoginCaseAndSlash.statusCode).toBe(403);
   });
 
   it('блокирует sibling-subdomain same-site CSRF в same-origin окружении и cross-site везде', () => {
