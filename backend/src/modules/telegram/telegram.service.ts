@@ -878,7 +878,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     await this.telegram.sendMessage({
       chatId,
       replyToMessageId: message.message_id,
-      text: this.formatDraftCard(draft, suggestedProject?.title ?? null),
+      text: this.formatDraftCard(draft, suggestedProject?.title ?? null, studioContext.role),
       replyMarkup: this.buildDraftKeyboard(draft, suggestedProject?.title ?? null, studioContext.role),
     });
   }
@@ -1105,7 +1105,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    if (action === 'save' || action === 'notify' || action === 'task') {
+    if (action === 'save' || action === 'notify' || action === 'task' || action === 'tasknotify') {
       await this.handleCommitDraftCallback(
         callbackQuery.id,
         action,
@@ -1190,7 +1190,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       await this.telegram.editMessageText({
         chatId,
         messageId,
-        text: this.formatDraftCard(draft, projectTitle),
+        text: this.formatDraftCard(draft, projectTitle, role),
         replyMarkup: this.buildDraftKeyboard(draft, projectTitle, role),
       });
     }
@@ -1229,7 +1229,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       await this.telegram.editMessageText({
         chatId,
         messageId,
-        text: this.formatDraftCard(updatedDraft, selected.title),
+        text: this.formatDraftCard(updatedDraft, selected.title, role),
         replyMarkup: this.buildDraftKeyboard(updatedDraft, selected.title, role),
       });
     }
@@ -1243,14 +1243,17 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
    */
   private async handleCommitDraftCallback(
     callbackQueryId: string,
-    action: 'save' | 'notify' | 'task',
+    action: 'save' | 'notify' | 'task' | 'tasknotify',
     draft: ITelegramPendingDraftRecord,
     caller: IUserTelegramProfile,
     role: StudioRole,
     chatId: bigint,
     messageId: number | undefined,
   ): Promise<void> {
-    if (action === 'task' && role !== StudioRole.HEAD) {
+    const createsTask = action === 'task' || action === 'tasknotify';
+    const sendsNotification = action === 'notify' || action === 'tasknotify';
+
+    if (createsTask && role !== StudioRole.HEAD) {
       await this.telegram.answerCallbackQuery(
         callbackQueryId,
         'Создавать задачи напрямую может только руководитель студии',
@@ -1346,7 +1349,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    if (action === 'task') {
+    if (createsTask) {
       const description =
         [draft.summary, draft.rawText].filter(Boolean).join('\n\n') || undefined;
       await this.inboxService.convertToTask(project.id, inboxItem.id, caller.id, {
@@ -1360,13 +1363,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
 
     const origin = this.config.frontendOrigin.replace(/\/+$/, '');
-    const targetUrl =
-      action === 'task'
-        ? `${origin}/projects/${project.id}/board`
-        : `${origin}/projects/${project.id}/materials`;
+    const targetUrl = createsTask
+      ? `${origin}/projects/${project.id}/board`
+      : `${origin}/projects/${project.id}/materials`;
 
     let notifiedCount = 0;
-    if (action === 'notify') {
+    if (sendsNotification) {
       notifiedCount = await this.notifyProjectMembers(
         project.id,
         project.title,
@@ -1379,7 +1381,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     await this.repo.deleteDraft(draft.id);
 
     const lines = [
-      action === 'task'
+      createsTask
         ? `✅ Задача создана в проекте «${project.title}»`
         : `✅ Сохранено в проект «${project.title}»`,
       `📌 ${draft.title}`,
@@ -1393,7 +1395,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     if (attachedLinksCount > 0) {
       lines.push(`🔗 Прикреплено ссылок: ${attachedLinksCount}`);
     }
-    if (action === 'notify') {
+    if (sendsNotification) {
       lines.push(`🔔 Уведомлено участников: ${notifiedCount}`);
     }
     lines.push(`🔗 ${targetUrl}`);
@@ -1409,7 +1411,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     if (!callbackAnswered) {
       await this.telegram.answerCallbackQuery(
         callbackQueryId,
-        action === 'task' ? 'Задача создана' : 'Сохранено в материалы',
+        createsTask ? 'Задача создана' : 'Сохранено в материалы',
       );
     }
   }
@@ -1612,12 +1614,13 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   private formatDraftCard(
     draft: ITelegramPendingDraftRecord,
     projectTitle: string | null,
+    role: StudioRole = StudioRole.HEAD,
   ): string {
     const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
     const extractedUrls = extractUrlsFromText(draft.rawText ?? '');
 
     const lines = [
-      '📥 Новый материал',
+      role === StudioRole.HEAD ? '📋 Новая задача' : '📥 Новый материал',
       '',
       `📌 ${draft.title}`,
       ...(showSummary && draft.summary ? [`📝 ${draft.summary.trim()}`] : []),
@@ -1638,19 +1641,22 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     return lines.join('\n');
   }
 
-  /** Строит inline-клавиатуру действий для карточки черновика. */
+  /** Строит inline-клавиатуру действий для карточки черновика (для руководителя по умолчанию — в задачи). */
   private buildDraftKeyboard(
     draft: ITelegramPendingDraftRecord,
     projectTitle: string | null,
     role: StudioRole,
   ): ITelegramInlineKeyboardMarkup {
     const rows: ITelegramInlineButton[][] = [];
+    const isHead = role === StudioRole.HEAD;
 
     if (draft.suggestedProjectId && projectTitle) {
       rows.push([
         {
-          text: `✅ В «${truncateLabel(projectTitle, 24)}»`,
-          callback_data: `tg:save:${draft.id}`,
+          text: isHead
+            ? `✅ В задачи «${truncateLabel(projectTitle, 20)}»`
+            : `✅ В материалы «${truncateLabel(projectTitle, 18)}»`,
+          callback_data: isHead ? `tg:task:${draft.id}` : `tg:save:${draft.id}`,
         },
         {
           text: '📁 Другой проект',
@@ -1666,18 +1672,25 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       ]);
     }
 
-    const secondRow: ITelegramInlineButton[] = [];
-    if (role === StudioRole.HEAD) {
-      secondRow.push({
-        text: '➕ Сразу в задачу',
-        callback_data: `tg:task:${draft.id}`,
-      });
+    if (isHead) {
+      rows.push([
+        {
+          text: '📥 Только в материалы',
+          callback_data: `tg:save:${draft.id}`,
+        },
+        {
+          text: '🔔 В задачи и уведомить',
+          callback_data: `tg:tasknotify:${draft.id}`,
+        },
+      ]);
+    } else {
+      rows.push([
+        {
+          text: '🔔 Сохранить и уведомить',
+          callback_data: `tg:notify:${draft.id}`,
+        },
+      ]);
     }
-    secondRow.push({
-      text: '🔔 Сохранить и уведомить',
-      callback_data: `tg:notify:${draft.id}`,
-    });
-    rows.push(secondRow);
 
     rows.push([
       {
