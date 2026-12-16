@@ -5,12 +5,13 @@ import { Prisma, TelegramLinkKind } from '@prisma/client';
 
 import { StudioRole, TaskType } from '@hlopushka/shared';
 
-import { ErrorCodes, NotFoundException } from '@/core/exceptions';
+import { ConflictException, ErrorCodes, NotFoundException } from '@/core/exceptions';
 
 import { PrismaService } from '@/infrastructure/prisma/prisma.service';
 import type { ITelegramStoredFileDescriptor } from '@/infrastructure/telegram/telegram-client.interface';
 
 const MAX_BUFFERED_MESSAGES_PER_CHAT = 50;
+const MAX_NOTIFICATION_RECIPIENTS = 50;
 const LINK_CODE_RANDOM_BYTES = 6;
 
 const CHAT_LINK_INCLUDE = {
@@ -233,8 +234,9 @@ export class TelegramRepository {
   }
 
   /**
-   * Привязывает Telegram-аккаунт к пользователю, предварительно освобождая этот
-   * `telegramUserId` у прежней учётной записи при перепривязке.
+   * Привязывает Telegram-аккаунт к пользователю.
+   * Если `telegramUserId` уже привязан к другому профилю, бросает `ConflictException`
+   * и не отвязывает прежний аккаунт.
    */
   public async linkUserTelegram(
     userId: string,
@@ -242,38 +244,67 @@ export class TelegramRepository {
     username: string | null,
   ): Promise<IUserTelegramProfile> {
     const normalizedUsername = username?.trim().replace(/^@/, '').slice(0, 100) || null;
-    return this.prisma.$transaction(async (tx) => {
-      await tx.user.updateMany({
-        where: { telegramUserId, id: { not: userId } },
-        data: { telegramUserId: null, telegramUsername: null },
-      });
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const existingOwner = await tx.user.findUnique({
+          where: { telegramUserId },
+          select: { id: true },
+        });
+        if (existingOwner && existingOwner.id !== userId) {
+          throw new ConflictException(
+            'Этот Telegram-аккаунт уже привязан к другому профилю Хлопушки. Сначала отвяжите его в настройках старого аккаунта.',
+            telegramUserId.toString(),
+            ErrorCodes.MEMBER_ALREADY_EXISTS,
+          );
+        }
 
-      return tx.user.update({
-        where: { id: userId },
-        data: {
-          telegramUserId,
-          telegramUsername: normalizedUsername,
-        },
-        select: {
-          id: true,
-          name: true,
-          telegramUserId: true,
-          telegramUsername: true,
-          telegramNotificationsEnabled: true,
-        },
+        return tx.user.update({
+          where: { id: userId },
+          data: {
+            telegramUserId,
+            telegramUsername: normalizedUsername,
+          },
+          select: {
+            id: true,
+            name: true,
+            telegramUserId: true,
+            telegramUsername: true,
+            telegramNotificationsEnabled: true,
+          },
+        });
       });
-    });
+    } catch (error: unknown) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException(
+          'Этот Telegram-аккаунт уже привязан к другому профилю Хлопушки. Сначала отвяжите его в настройках старого аккаунта.',
+          telegramUserId.toString(),
+          ErrorCodes.MEMBER_ALREADY_EXISTS,
+        );
+      }
+      throw error;
+    }
   }
 
-  /** Отвязывает Telegram-аккаунт от пользователя. */
+  /** Отвязывает Telegram-аккаунт от пользователя и аннулирует его неиспользованные `USER`-коды. */
   public async unlinkUserTelegram(userId: string): Promise<void> {
-    const result = await this.prisma.user.updateMany({
-      where: { id: userId },
-      data: { telegramUserId: null, telegramUsername: null },
+    await this.prisma.$transaction(async (tx) => {
+      const result = await tx.user.updateMany({
+        where: { id: userId },
+        data: { telegramUserId: null, telegramUsername: null },
+      });
+      if (result.count === 0) {
+        throw new NotFoundException('Пользователь не найден', userId, ErrorCodes.USER_NOT_FOUND);
+      }
+
+      await tx.telegramLinkCode.updateMany({
+        where: {
+          userId,
+          kind: TelegramLinkKind.USER,
+          consumedAt: null,
+        },
+        data: { consumedAt: new Date() },
+      });
     });
-    if (result.count === 0) {
-      throw new NotFoundException('Пользователь не найден', userId, ErrorCodes.USER_NOT_FOUND);
-    }
   }
 
   /** Переключает флаг Telegram-уведомлений в профиле пользователя. */
@@ -301,19 +332,42 @@ export class TelegramRepository {
     }
   }
 
-  /** Создаёт одноразовый криптостойкий 12-символьный код привязки (hex, верхний регистр). */
+  /**
+   * Создаёт одноразовый криптостойкий 12-символьный код привязки (hex, верхний регистр),
+   * очищая истёкшие коды и аннулируя прежние неиспользованные коды для `(userId, kind, studioId)`.
+   */
   public async createLinkCode(
     input: ICreateTelegramLinkCodeInput,
   ): Promise<ITelegramLinkCodeRecord> {
     const code = randomBytes(LINK_CODE_RANDOM_BYTES).toString('hex').toUpperCase();
-    return this.prisma.telegramLinkCode.create({
-      data: {
-        code,
-        kind: input.kind,
-        userId: input.userId,
-        studioId: input.studioId ?? null,
-        expiresAt: input.expiresAt,
-      },
+    const studioId = input.studioId ?? null;
+
+    return this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+
+      await tx.telegramLinkCode.deleteMany({
+        where: { expiresAt: { lte: now } },
+      });
+
+      await tx.telegramLinkCode.updateMany({
+        where: {
+          userId: input.userId,
+          kind: input.kind,
+          studioId,
+          consumedAt: null,
+        },
+        data: { consumedAt: now },
+      });
+
+      return tx.telegramLinkCode.create({
+        data: {
+          code,
+          kind: input.kind,
+          userId: input.userId,
+          studioId,
+          expiresAt: input.expiresAt,
+        },
+      });
     });
   }
 
@@ -392,44 +446,90 @@ export class TelegramRepository {
     return row ? this.toChatLinkRecord(row) : null;
   }
 
-  /** Создаёт или обновляет привязку группового Telegram-чата к студии. */
+  /**
+   * Создаёт или обновляет привязку группового Telegram-чата в пределах той же студии.
+   * При попытке перехватить чат другой студии бросает `ConflictException`.
+   */
   public async upsertStudioChatLink(
     input: IUpsertStudioChatLinkInput,
   ): Promise<ITelegramChatLinkRecord> {
     const normalizedTitle = input.title.trim().slice(0, 255) || `Чат ${input.chatId.toString()}`;
-    const row = await this.prisma.telegramChatLink.upsert({
-      where: { chatId: input.chatId },
-      create: {
-        studioId: input.studioId,
-        chatId: input.chatId,
-        title: normalizedTitle,
-        linkedById: input.linkedById,
-      },
-      update: {
-        studioId: input.studioId,
-        title: normalizedTitle,
-        linkedById: input.linkedById,
-      },
-      include: CHAT_LINK_INCLUDE,
-    });
-    return this.toChatLinkRecord(row);
+    try {
+      const row = await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.telegramChatLink.findUnique({
+          where: { chatId: input.chatId },
+          select: { id: true, studioId: true },
+        });
+
+        if (existing && existing.studioId !== input.studioId) {
+          throw new ConflictException(
+            'Этот чат уже привязан к другой студии. Сначала отвяжите его в настройках прежней студии.',
+            input.chatId.toString(),
+            ErrorCodes.STUDIO_ACCESS_DENIED,
+          );
+        }
+
+        if (existing) {
+          return tx.telegramChatLink.update({
+            where: { id: existing.id },
+            data: {
+              title: normalizedTitle,
+              linkedById: input.linkedById,
+            },
+            include: CHAT_LINK_INCLUDE,
+          });
+        }
+
+        return tx.telegramChatLink.create({
+          data: {
+            studioId: input.studioId,
+            chatId: input.chatId,
+            title: normalizedTitle,
+            linkedById: input.linkedById,
+          },
+          include: CHAT_LINK_INCLUDE,
+        });
+      });
+
+      return this.toChatLinkRecord(row);
+    } catch (error: unknown) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException(
+          'Этот чат уже привязан к другой студии. Сначала отвяжите его в настройках прежней студии.',
+          input.chatId.toString(),
+          ErrorCodes.STUDIO_ACCESS_DENIED,
+        );
+      }
+      throw error;
+    }
   }
 
-  /** Отвязывает групповой Telegram-чат от студии; бросает `TELEGRAM_CHAT_NOT_FOUND`, если его нет. */
+  /**
+   * Отвязывает групповой Telegram-чат от студии, атомарно очищая буфер сообщений
+   * и незавершённые черновики этого чата; бросает `TELEGRAM_CHAT_NOT_FOUND`, если его нет.
+   */
   public async deleteStudioChatLink(studioId: string, chatLinkId: string): Promise<void> {
-    const existing = await this.prisma.telegramChatLink.findFirst({
-      where: { id: chatLinkId, studioId },
-      select: { id: true },
-    });
-    if (!existing) {
-      throw new NotFoundException(
-        'Привязанный чат Telegram не найден',
-        chatLinkId,
-        ErrorCodes.TELEGRAM_CHAT_NOT_FOUND,
-      );
-    }
+    await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.telegramChatLink.findFirst({
+        where: { id: chatLinkId, studioId },
+        select: { id: true, chatId: true },
+      });
+      if (!existing) {
+        throw new NotFoundException(
+          'Привязанный чат Telegram не найден',
+          chatLinkId,
+          ErrorCodes.TELEGRAM_CHAT_NOT_FOUND,
+        );
+      }
 
-    await this.prisma.telegramChatLink.delete({ where: { id: existing.id } });
+      await tx.telegramChatLink.delete({ where: { id: existing.id } });
+      await tx.telegramMessageBuffer.deleteMany({
+        where: { chatId: existing.chatId },
+      });
+      await tx.telegramPendingDraft.deleteMany({
+        where: { studioId, chatId: existing.chatId },
+      });
+    });
   }
 
   /** Возвращает роль пользователя в указанной студии или `null`, если он не сотрудник. */
@@ -467,6 +567,28 @@ export class TelegramRepository {
     });
   }
 
+  /**
+   * Возвращает проекты студии с учётом RBAC:
+   * для `HEAD` — все проекты студии, для остальных — только проекты с членством `ProjectMember`.
+   */
+  public async findAccessibleStudioProjects(
+    studioId: string,
+    userId: string,
+    role: StudioRole,
+  ): Promise<IStudioProjectSummary[]> {
+    return this.prisma.project.findMany({
+      where:
+        role === StudioRole.HEAD
+          ? { studioId }
+          : {
+              studioId,
+              members: { some: { userId } },
+            },
+      select: { id: true, title: true },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+    });
+  }
+
   /** Возвращает проект и имя его студии строго внутри указанной студии. */
   public async findStudioProjectWithStudio(
     studioId: string,
@@ -490,7 +612,7 @@ export class TelegramRepository {
     };
   }
 
-  /** Возвращает участников проекта с их настройками Telegram-уведомлений. */
+  /** Возвращает до 50 участников проекта с их настройками Telegram-уведомлений. */
   public async findProjectMembersWithTelegram(
     projectId: string,
   ): Promise<IProjectMemberTelegramInfo[]> {
@@ -507,6 +629,7 @@ export class TelegramRepository {
         },
       },
       orderBy: { joinedAt: 'asc' },
+      take: MAX_NOTIFICATION_RECIPIENTS,
     });
 
     return rows.map((row) => ({
@@ -656,6 +779,17 @@ export class TelegramRepository {
       }
       throw error;
     }
+  }
+
+  /**
+   * Атомарно забирает (удаляет) черновик перед коммитом, исключая повторную обработку
+   * при дублирующемся нажатии inline-кнопки. Возвращает `true`, если черновик успешно забран.
+   */
+  public async claimDraftById(draftId: string): Promise<boolean> {
+    const result = await this.prisma.telegramPendingDraft.deleteMany({
+      where: { id: draftId },
+    });
+    return result.count === 1;
   }
 
   /** Удаляет черновик по идентификатору (идемпотентно). */

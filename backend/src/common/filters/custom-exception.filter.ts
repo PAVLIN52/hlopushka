@@ -49,12 +49,33 @@ export class CustomExceptionFilter implements ExceptionFilter {
       return { status, body: { code: exception.code, message: exception.message, value: exception.value } };
     }
 
-    // Маршрут не найден и подобные ошибки самого фреймворка — не «сбой сервера».
-    if (exception instanceof HttpException && exception.getStatus() === HttpStatus.NOT_FOUND) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        body: { code: 'ROUTE_NOT_FOUND', message: 'Адрес не найден' },
-      };
+    // Маршрут не найден, превышение лимита запросов и ошибки парсера/multer — не «сбой сервера».
+    if (exception instanceof HttpException) {
+      const status = exception.getStatus();
+      if (status === HttpStatus.NOT_FOUND) {
+        return {
+          status: HttpStatus.NOT_FOUND,
+          body: { code: 'ROUTE_NOT_FOUND', message: 'Адрес не найден' },
+        };
+      }
+      if (status === HttpStatus.TOO_MANY_REQUESTS) {
+        return {
+          status: HttpStatus.TOO_MANY_REQUESTS,
+          body: { code: 'RATE_LIMITED', message: 'Слишком много запросов. Повторите позже.' },
+        };
+      }
+      if (status === HttpStatus.PAYLOAD_TOO_LARGE) {
+        return {
+          status: HttpStatus.PAYLOAD_TOO_LARGE,
+          body: { code: ErrorCodes.FILE_TOO_LARGE, message: 'Файл превышает допустимый размер' },
+        };
+      }
+      if (status === HttpStatus.BAD_REQUEST) {
+        return {
+          status: HttpStatus.BAD_REQUEST,
+          body: { code: ErrorCodes.VALIDATION, message: 'Некорректные параметры запроса' },
+        };
+      }
     }
 
     const error = exception instanceof Error ? exception : new Error(String(exception));

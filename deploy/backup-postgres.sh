@@ -4,12 +4,14 @@
 #   30 3 * * * /home/$USER/hlopushka/deploy/backup-postgres.sh >> /var/log/hlopushka-backup.log 2>&1
 
 set -euo pipefail
+umask 077
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_DIR="${BACKUP_DIR:-$APP_DIR/backups}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 
-mkdir -p "$BACKUP_DIR"
+mkdir -p -m 700 "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 
 if [ -f "$APP_DIR/.env" ]; then
   set -a

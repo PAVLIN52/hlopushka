@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Put } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 
 import { ProjectAction, StudioAiStatusDto } from '@hlopushka/shared';
 
@@ -28,6 +29,9 @@ export class AiController {
 
   @Put()
   @StudioAccess(ProjectAction.MANAGE)
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 100 : 10) },
+  })
   public async saveStudioKey(
     @Param('studioId', STUDIO_ID_PIPE) studioId: string,
     @CurrentUser() user: AuthenticatedUser,

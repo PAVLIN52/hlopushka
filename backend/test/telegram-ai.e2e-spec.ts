@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import request from 'supertest';
 
 import {
@@ -14,7 +15,9 @@ import {
   TelegramUserStatusDto,
 } from '@hlopushka/shared';
 
-import { APP_CONFIG, AppConfig } from '../src/config/app.config';
+import { AppModule } from '../src/app.module';
+import { APP_CONFIG, AppConfig, loadConfig } from '../src/config/app.config';
+import { configureHttpApp } from '../src/config/http-app.config';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import {
   NoopTelegramClient,
@@ -26,7 +29,6 @@ import {
   connect,
   createProject,
   createStudio,
-  createTestApp,
   resetDatabase,
   signUp,
   TestUser,
@@ -42,16 +44,33 @@ describe('Telegram-бот (/add) и ИИ-разбор материалов (004)
   let webhookSecret: string;
   let noopClient: NoopTelegramClient | null;
 
+  const prevBotToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevWebhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
+
   beforeAll(async () => {
-    app = await createTestApp();
+    process.env.TELEGRAM_BOT_TOKEN = 'test-e2e-bot-token';
+    process.env.TELEGRAM_WEBHOOK_SECRET = 'test-e2e-webhook-secret-0123456789abcdef';
+    const noop = new NoopTelegramClient();
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(TELEGRAM_CLIENT)
+      .useValue(noop)
+      .compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    configureHttpApp(app, loadConfig());
+    await app.init();
+
     const config = app.get<AppConfig>(APP_CONFIG);
-    webhookSecret = config.telegram?.webhookSecret ?? config.encryptionKey;
-    const client = app.get<unknown>(TELEGRAM_CLIENT);
-    noopClient = client instanceof NoopTelegramClient ? client : null;
+    webhookSecret = config.telegram?.webhookSecret ?? '';
+    expect(webhookSecret).toBe('test-e2e-webhook-secret-0123456789abcdef');
+    noopClient = noop;
   });
 
   afterAll(async () => {
     await app?.close();
+    if (prevBotToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevBotToken;
+    if (prevWebhookSecret === undefined) delete process.env.TELEGRAM_WEBHOOK_SECRET;
+    else process.env.TELEGRAM_WEBHOOK_SECRET = prevWebhookSecret;
   });
 
   beforeEach(async () => {
@@ -374,7 +393,7 @@ describe('Telegram-бот (/add) и ИИ-разбор материалов (004)
 
       const dbRow = await prisma.studioAiConnection.findUnique({ where: { studioId } });
       expect(dbRow).not.toBeNull();
-      expect(dbRow?.encryptedApiKey).toMatch(/^v1:/);
+      expect(dbRow?.encryptedApiKey).toMatch(/^v2:/);
       expect(dbRow?.encryptedApiKey).not.toBe(validKey);
       expect(dbRow?.encryptedApiKey).not.toContain(validKey);
       expect(dbRow?.keyHint).toBe('...9876');

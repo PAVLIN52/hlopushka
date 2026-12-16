@@ -217,6 +217,15 @@ export class AttachmentsRepository
     });
   }
 
+  /** Проверяет, привязан ли файл провайдера уже к какому-либо вложению в БД. */
+  public async existsByProviderFileId(providerFileId: string): Promise<boolean> {
+    const row = await this.prisma.attachment.findFirst({
+      where: { providerFileId },
+      select: { id: true },
+    });
+    return row !== null;
+  }
+
   /** Возвращает проект и данные его студии (для определения облачного хранилища и папок). */
   public async findProjectWithStudio(projectId: string): Promise<ProjectWithStudio | null> {
     const row = await this.prisma.project.findUnique({

@@ -111,9 +111,13 @@ function resolveAllDayEndDate(startAt: Date, endAt: Date): string {
   return formatDateOnly(addUtcDays(endAt, 1));
 }
 
-function escapeParamValue(value: string, field: string): string {
-  assertNoCrlf(value, field);
-  return value.replace(/"/g, "'");
+/** Нормализует переводы строк в однострочных отображаемых полях (защита от CRLF-инъекции без отказа экспорта). */
+export function normalizeIcsSingleLine(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ');
+}
+
+function escapeParamValue(value: string): string {
+  return normalizeIcsSingleLine(value).replace(/"/g, "'");
 }
 
 function getCodePointUtf8Bytes(char: string): number {
@@ -201,10 +205,11 @@ export function buildVEventLines(
     throw new ValidationException('UID события не может быть пустым', { uid: event.uid }, ErrorCodes.VALIDATION);
   }
 
-  assertNoCrlf(event.summary, 'summary');
-  if (event.location !== undefined && event.location !== null) {
-    assertNoCrlf(event.location, 'location');
-  }
+  const normalizedSummary = normalizeIcsSingleLine(event.summary);
+  const normalizedLocation =
+    event.location !== undefined && event.location !== null
+      ? normalizeIcsSingleLine(event.location)
+      : null;
 
   assertValidDate(event.startAt, 'startAt');
   assertValidDate(event.endAt, 'endAt');
@@ -243,14 +248,14 @@ export function buildVEventLines(
     lines.push(`DTEND:${formatUtcDateTime(event.endAt)}`);
   }
 
-  lines.push(`SUMMARY:${escapeIcsText(event.summary)}`);
+  lines.push(`SUMMARY:${escapeIcsText(normalizedSummary)}`);
 
   if (event.description !== undefined && event.description !== null && event.description.length > 0) {
     lines.push(`DESCRIPTION:${escapeIcsText(event.description)}`);
   }
 
-  if (event.location !== undefined && event.location !== null && event.location.length > 0) {
-    lines.push(`LOCATION:${escapeIcsText(event.location)}`);
+  if (normalizedLocation !== null && normalizedLocation.length > 0) {
+    lines.push(`LOCATION:${escapeIcsText(normalizedLocation)}`);
   }
 
   const resolvedStatus = event.status ?? defaultStatus;
@@ -267,7 +272,7 @@ export function buildVEventLines(
         ErrorCodes.VALIDATION,
       );
     }
-    const organizerName = escapeParamValue(event.organizer.name, 'organizer.name');
+    const organizerName = escapeParamValue(event.organizer.name);
     lines.push(`ORGANIZER;CN="${organizerName}":mailto:${event.organizer.email}`);
   }
 
@@ -281,7 +286,7 @@ export function buildVEventLines(
           ErrorCodes.VALIDATION,
         );
       }
-      const attendeeName = escapeParamValue(attendee.name, 'attendee.name');
+      const attendeeName = escapeParamValue(attendee.name);
       lines.push(
         `ATTENDEE;CN="${attendeeName}";RSVP=TRUE;PARTSTAT=${attendee.partstat}:mailto:${attendee.email}`,
       );
@@ -296,7 +301,7 @@ export function buildVEventLines(
  * Собирает итоговый документ `VCALENDAR` с переносами `\r\n` и сворачиванием строк по 75 октетов UTF-8.
  */
 export function buildCalendarLines(header: ICalendarHeader, eventLines: readonly string[]): string {
-  assertNoCrlf(header.calendarName, 'calendarName');
+  const calendarName = normalizeIcsSingleLine(header.calendarName);
 
   const lines: string[] = [
     'BEGIN:VCALENDAR',
@@ -304,7 +309,7 @@ export function buildCalendarLines(header: ICalendarHeader, eventLines: readonly
     `PRODID:${ICS_PRODID}`,
     'CALSCALE:GREGORIAN',
     `METHOD:${header.method}`,
-    `X-WR-CALNAME:${escapeIcsText(header.calendarName)}`,
+    `X-WR-CALNAME:${escapeIcsText(calendarName)}`,
     ...eventLines,
     'END:VCALENDAR',
   ];

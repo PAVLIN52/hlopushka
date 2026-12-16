@@ -13,6 +13,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 import type {} from 'multer';
 
 import { AttachmentDto, ProjectAction, ResumableUploadSessionDto } from '@hlopushka/shared';
@@ -54,6 +55,9 @@ export class AttachmentsController {
 
   @Post('upload')
   @ProjectAccess(ProjectAction.VIEW)
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 500 : 30) },
+  })
   @HttpCode(HttpStatus.CREATED)
   @UseInterceptors(FileInterceptor('file'))
   public async upload(
@@ -67,6 +71,9 @@ export class AttachmentsController {
 
   @Post('upload-sessions')
   @ProjectAccess(ProjectAction.VIEW)
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 500 : 60) },
+  })
   @HttpCode(HttpStatus.CREATED)
   public async initResumableUpload(
     @Param('id', PROJECT_ID) projectId: string,

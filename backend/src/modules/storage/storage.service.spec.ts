@@ -1,4 +1,4 @@
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 
 import { StorageProvider, StudioRole } from '@hlopushka/shared';
 
@@ -8,11 +8,13 @@ import {
   NotFoundException,
   ValidationException,
 } from '@/core/exceptions';
+import { AppLogger } from '@/core/patterns/singleton';
 
 import { AppConfig } from '@/config/app.config';
 import {
   GoogleDriveStorageProvider,
   IDevStoredFile,
+  IDevStoredFileStream,
   IGoogleOAuthExchangeResult,
   ILocalDevChunkResult,
   LocalDevStorageProvider,
@@ -64,6 +66,9 @@ class FakeStorageRepository {
   public readonly connections = new Map<string, StudioStorageConnectionRecord>();
   public readonly devFileAccess = new Set<string>();
   public deleteCalls: string[] = [];
+  public headChecker: ((studioId: string, userId: string) => boolean) | null = null;
+  public onBeforeDelete: ((studioId: string) => void) | null = null;
+  public onBeforeUpsert: ((studioId: string) => void) | null = null;
 
   public async findByStudioId(studioId: string): Promise<StudioStorageConnectionRecord | null> {
     return this.connections.get(studioId) ?? null;
@@ -72,6 +77,7 @@ class FakeStorageRepository {
   public async upsertConnection(
     data: UpsertStudioStorageConnectionData,
   ): Promise<StudioStorageConnectionRecord> {
+    this.onBeforeUpsert?.(data.studioId);
     const now = new Date('2026-12-15T12:00:00.000Z');
     const existing = this.connections.get(data.studioId);
     const record: StudioStorageConnectionRecord = {
@@ -90,7 +96,17 @@ class FakeStorageRepository {
     return record;
   }
 
+  public async upsertConnectionIfHead(
+    data: UpsertStudioStorageConnectionData,
+  ): Promise<StudioStorageConnectionRecord | null> {
+    if (this.headChecker && !this.headChecker(data.studioId, data.connectedById)) {
+      return null;
+    }
+    return this.upsertConnection(data);
+  }
+
   public async deleteByStudioId(studioId: string): Promise<boolean> {
+    this.onBeforeDelete?.(studioId);
     this.deleteCalls.push(studioId);
     return this.connections.delete(studioId);
   }
@@ -117,6 +133,7 @@ class FakeGoogleDriveProvider {
   public configured = true;
   public invalidatedStudios: string[] = [];
   public exchangeCalls: string[] = [];
+  public onExchange: (() => void) | null = null;
   public exchangeResult: IGoogleOAuthExchangeResult = {
     refreshToken: 'plain-google-refresh-token',
     accountEmail: 'studio@gmail.com',
@@ -134,6 +151,7 @@ class FakeGoogleDriveProvider {
 
   public async exchangeAuthCode(code: string): Promise<IGoogleOAuthExchangeResult> {
     this.exchangeCalls.push(code);
+    this.onExchange?.();
     return this.exchangeResult;
   }
 
@@ -147,6 +165,7 @@ class FakeLocalDevProvider {
   public invalidatedStudios: string[] = [];
   public readonly files = new Map<string, IDevStoredFile>();
   public readCalls: string[] = [];
+  public readStreamCalls: string[] = [];
   public chunkCalls: Array<{
     providerSessionId: string;
     source: Readable | Buffer;
@@ -169,6 +188,20 @@ class FakeLocalDevProvider {
       throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
     }
     return file;
+  }
+
+  public async readDevFileStream(fileId: string): Promise<IDevStoredFileStream | null> {
+    this.readStreamCalls.push(fileId);
+    const file = this.files.get(fileId);
+    if (!file) {
+      return null;
+    }
+    return {
+      stream: Readable.from([file.buffer]),
+      fileName: file.fileName,
+      mimeType: file.mimeType,
+      sizeBytes: file.sizeBytes,
+    };
   }
 
   public async writeResumableChunk(
@@ -199,6 +232,8 @@ describe('StorageService — подключение Google Диска, резо�
     studios = new FakeStudiosService();
     studios.setRole(STUDIO_ID, HEAD_USER_ID, StudioRole.HEAD);
     studios.setRole(STUDIO_ID, MEMBER_USER_ID, StudioRole.MEMBER);
+    repo.headChecker = (studioId, userId) =>
+      studios.roles.get(`${studioId}:${userId}`) === StudioRole.HEAD;
 
     service = new StorageService(
       repo as unknown as StorageRepository,
@@ -208,6 +243,10 @@ describe('StorageService — подключение Google Диска, резо�
       studios as unknown as StudiosService,
       config,
     );
+  });
+
+  afterEach(() => {
+    AppLogger.getInstance().setSink(null);
   });
 
   describe('getStatus', () => {
@@ -268,24 +307,30 @@ describe('StorageService — подключение Google Диска, резо�
       }
     });
 
-    it('подписывает state с studioId и userId и возвращает authUrl', () => {
-      const result = service.getGoogleAuthUrl(STUDIO_ID, HEAD_USER_ID);
-      const parsedUrl = new URL(result.authUrl);
+    it('подписывает state с studioId, userId и nonce и возвращает authUrl', () => {
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const parsedUrl = new URL(flow.authUrl);
       const state = parsedUrl.searchParams.get('state');
 
+      expect(flow.nonce).toMatch(/^[0-9a-f]{32}$/);
       expect(state).toBeTruthy();
-      expect(cipher.verifyState(state as string)).toEqual({
+      expect(cipher.verifyState(state as string, { expectedNonce: flow.nonce })).toEqual({
         studioId: STUDIO_ID,
         userId: HEAD_USER_ID,
+        nonce: flow.nonce,
       });
+
+      const dto = service.getGoogleAuthUrl(STUDIO_ID, HEAD_USER_ID);
+      expect(new URL(dto.authUrl).searchParams.get('state')).toBeTruthy();
     });
   });
 
   describe('handleGoogleCallback', () => {
-    it('проверяет роль HEAD, шифрует refresh_token, сохраняет подключение и сбрасывает кэш', async () => {
-      const state = cipher.signState({ studioId: STUDIO_ID, userId: HEAD_USER_ID });
+    it('проверяет nonce и роль HEAD, шифрует refresh_token с AAD, сохраняет подключение и сбрасывает кэш', async () => {
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
 
-      const redirectUrl = await service.handleGoogleCallback('oauth-code-123', state);
+      const redirectUrl = await service.handleGoogleCallback('oauth-code-123', state, flow.nonce);
 
       expect(redirectUrl).toBe(
         `http://localhost:3000/studios/${STUDIO_ID}/integrations?google=connected`,
@@ -301,16 +346,46 @@ describe('StorageService — подключение Google Диска, резо�
       expect(saved?.rootFolderName).toBe('Хлопушка');
       expect(saved?.connectedById).toBe(HEAD_USER_ID);
       expect(saved?.encryptedRefreshToken).toBeTruthy();
+      expect(saved?.encryptedRefreshToken).toMatch(/^v2:/);
       expect(saved?.encryptedRefreshToken).not.toContain('plain-google-refresh-token');
-      expect(cipher.decrypt(saved?.encryptedRefreshToken as string)).toBe(
-        'plain-google-refresh-token',
+      expect(
+        cipher.decrypt(saved?.encryptedRefreshToken as string, `studio-storage:${STUDIO_ID}`),
+      ).toBe('plain-google-refresh-token');
+      expect(() =>
+        cipher.decrypt(saved?.encryptedRefreshToken as string, 'studio-storage:other-studio'),
+      ).toThrow(ValidationException);
+    });
+
+    it('отклоняет callback без cookie-nonce или с несовпадающим nonce', async () => {
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
+
+      await expect(service.handleGoogleCallback('oauth-code-123', state)).rejects.toBeInstanceOf(
+        ValidationException,
       );
+      await expect(
+        service.handleGoogleCallback('oauth-code-123', state, 'wrong-nonce'),
+      ).rejects.toBeInstanceOf(ValidationException);
+      expect(googleDrive.exchangeCalls).toHaveLength(0);
+    });
+
+    it('делает OAuth state одноразовым (защита от replay)', async () => {
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
+
+      await service.handleGoogleCallback('oauth-code-123', state, flow.nonce);
+
+      await expect(
+        service.handleGoogleCallback('oauth-code-123', state, flow.nonce),
+      ).rejects.toBeInstanceOf(ValidationException);
+      expect(googleDrive.exchangeCalls).toHaveLength(1);
     });
 
     it('отклоняет callback, если пользователь больше не HEAD студии (ROLE_FORBIDDEN)', async () => {
-      const state = cipher.signState({ studioId: STUDIO_ID, userId: MEMBER_USER_ID });
+      const nonce = '0123456789abcdef0123456789abcdef';
+      const state = cipher.signState({ studioId: STUDIO_ID, userId: MEMBER_USER_ID, nonce });
 
-      const act = service.handleGoogleCallback('oauth-code-123', state);
+      const act = service.handleGoogleCallback('oauth-code-123', state, nonce);
 
       await expect(act).rejects.toBeInstanceOf(AccessDeniedException);
       await expect(act).rejects.toMatchObject({ code: ErrorCodes.ROLE_FORBIDDEN });
@@ -318,17 +393,48 @@ describe('StorageService — подключение Google Диска, резо�
       expect(repo.connections.size).toBe(0);
     });
 
+    it('защищает от TOCTOU: отклоняет запись, если пользователя понизили во время exchangeAuthCode', async () => {
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
+      googleDrive.onExchange = () => {
+        studios.setRole(STUDIO_ID, HEAD_USER_ID, StudioRole.MEMBER);
+      };
+
+      const act = service.handleGoogleCallback('oauth-code-123', state, flow.nonce);
+
+      await expect(act).rejects.toBeInstanceOf(AccessDeniedException);
+      await expect(act).rejects.toMatchObject({ code: ErrorCodes.ROLE_FORBIDDEN });
+      expect(repo.connections.size).toBe(0);
+    });
+
+    it('вызывает beforeDisconnect-слушатели перед заменой существующего подключения', async () => {
+      const order: string[] = [];
+      service.registerBeforeDisconnectListener(async (id) => {
+        order.push(`listener:${id}`);
+      });
+      repo.onBeforeUpsert = (id) => {
+        order.push(`upsert:${id}`);
+      };
+
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
+      await service.handleGoogleCallback('oauth-code-123', state, flow.nonce);
+
+      expect(order).toEqual([`listener:${STUDIO_ID}`, `upsert:${STUDIO_ID}`]);
+    });
+
     it('отклоняет callback с подделанным state (ValidationException)', async () => {
-      const act = service.handleGoogleCallback('oauth-code-123', 'tampered.signature');
+      const act = service.handleGoogleCallback('oauth-code-123', 'tampered.signature', 'nonce-1');
 
       await expect(act).rejects.toBeInstanceOf(ValidationException);
       expect(googleDrive.exchangeCalls).toHaveLength(0);
     });
 
     it('отклоняет callback без code (ValidationException)', async () => {
-      const state = cipher.signState({ studioId: STUDIO_ID, userId: HEAD_USER_ID });
+      const flow = service.createGoogleAuthFlow(STUDIO_ID, HEAD_USER_ID);
+      const state = new URL(flow.authUrl).searchParams.get('state') as string;
 
-      const act = service.handleGoogleCallback('', state);
+      const act = service.handleGoogleCallback('', state, flow.nonce);
 
       await expect(act).rejects.toBeInstanceOf(ValidationException);
       expect(googleDrive.exchangeCalls).toHaveLength(0);
@@ -336,12 +442,20 @@ describe('StorageService — подключение Google Диска, резо�
   });
 
   describe('disconnect', () => {
-    it('удаляет запись из БД и инвалидирует кэш обоих провайдеров', async () => {
+    it('вызывает beforeDisconnect-слушатели до удаления записи из БД и инвалидирует кэш', async () => {
+      const order: string[] = [];
+      const unsubscribe = service.registerBeforeDisconnectListener(async (id) => {
+        order.push(`listener:${id}`);
+      });
+      repo.onBeforeDelete = (id) => {
+        order.push(`delete:${id}`);
+      };
+
       repo.connections.set(STUDIO_ID, {
         id: 'conn-1',
         studioId: STUDIO_ID,
         provider: StorageProvider.GOOGLE_DRIVE,
-        encryptedRefreshToken: cipher.encrypt('secret-refresh'),
+        encryptedRefreshToken: cipher.encrypt('secret-refresh', `studio-storage:${STUDIO_ID}`),
         accountEmail: 'studio@gmail.com',
         rootFolderId: 'root-1',
         rootFolderName: 'Хлопушка',
@@ -352,20 +466,43 @@ describe('StorageService — подключение Google Диска, резо�
 
       await service.disconnect(STUDIO_ID);
 
+      expect(order).toEqual([`listener:${STUDIO_ID}`, `delete:${STUDIO_ID}`]);
       expect(repo.deleteCalls).toEqual([STUDIO_ID]);
       expect(repo.connections.has(STUDIO_ID)).toBe(false);
       expect(googleDrive.invalidatedStudios).toEqual([STUDIO_ID]);
       expect(localDev.invalidatedStudios).toEqual([STUDIO_ID]);
+
+      unsubscribe();
+      order.length = 0;
+      await service.disconnect(STUDIO_ID);
+      expect(order).toEqual([`delete:${STUDIO_ID}`]);
+    });
+
+    it('не блокирует disconnect при ошибке в beforeDisconnect-слушателе', async () => {
+      const warnings: string[] = [];
+      AppLogger.getInstance().setSink((line, level) => {
+        if (level === 'WARN') warnings.push(line);
+      });
+      service.registerBeforeDisconnectListener(async () => {
+        throw new Error('Abort network error');
+      });
+
+      await expect(service.disconnect(STUDIO_ID)).resolves.toBeUndefined();
+      expect(repo.deleteCalls).toEqual([STUDIO_ID]);
+      expect(warnings.some((line) => line.includes('Abort network error'))).toBe(true);
     });
   });
 
   describe('resolveProviderForStudio', () => {
-    it('возвращает GoogleDriveStorageProvider с расшифрованным токеном при активном подключении', async () => {
+    it('возвращает GoogleDriveStorageProvider с расшифрованным токеном при активном подключении (AAD)', async () => {
       repo.connections.set(STUDIO_ID, {
         id: 'conn-1',
         studioId: STUDIO_ID,
         provider: StorageProvider.GOOGLE_DRIVE,
-        encryptedRefreshToken: cipher.encrypt('decrypted-refresh-token'),
+        encryptedRefreshToken: cipher.encrypt(
+          'decrypted-refresh-token',
+          `studio-storage:${STUDIO_ID}`,
+        ),
         accountEmail: 'studio@gmail.com',
         rootFolderId: 'root-folder-42',
         rootFolderName: 'Хлопушка',
@@ -384,6 +521,28 @@ describe('StorageService — подключение Google Диска, резо�
         rootFolderName: 'Хлопушка',
         accountEmail: 'studio@gmail.com',
       });
+    });
+
+    it('отклоняет расшифровку, если зашифрованный токен перенесён из другой студии (AAD mismatch)', async () => {
+      repo.connections.set(STUDIO_ID, {
+        id: 'conn-1',
+        studioId: STUDIO_ID,
+        provider: StorageProvider.GOOGLE_DRIVE,
+        encryptedRefreshToken: cipher.encrypt(
+          'stolen-refresh-token',
+          'studio-storage:99999999-9999-4999-8999-999999999999',
+        ),
+        accountEmail: 'other@gmail.com',
+        rootFolderId: 'root-folder-42',
+        rootFolderName: 'Хлопушка',
+        connectedById: HEAD_USER_ID,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      await expect(service.resolveProviderForStudio(STUDIO_ID)).rejects.toBeInstanceOf(
+        ValidationException,
+      );
     });
 
     it('возвращает LocalDevStorageProvider, если студия не подключала Google Диск', async () => {
@@ -458,6 +617,52 @@ describe('StorageService — подключение Google Диска, резо�
 
       await expect(act).rejects.toBeInstanceOf(NotFoundException);
       await expect(act).rejects.toMatchObject({
+        code: ErrorCodes.ATTACHMENT_NOT_FOUND,
+        value: FILE_ID,
+      });
+    });
+  });
+
+  describe('readDevFileStreamForUser', () => {
+    const storedFile: IDevStoredFile = {
+      fileId: FILE_ID,
+      fileName: 'видео.mp4',
+      mimeType: 'video/mp4',
+      sizeBytes: 5,
+      buffer: Buffer.from('hello'),
+    };
+
+    it('возвращает поток файла пользователю с доступом к проекту', async () => {
+      repo.devFileAccess.add(`${FILE_ID}:${MEMBER_USER_ID}`);
+      localDev.files.set(FILE_ID, storedFile);
+
+      const result = await service.readDevFileStreamForUser(FILE_ID, MEMBER_USER_ID);
+      const chunks: Buffer[] = [];
+      for await (const chunk of result.stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+      }
+
+      expect(result.fileName).toBe('видео.mp4');
+      expect(result.mimeType).toBe('video/mp4');
+      expect(result.sizeBytes).toBe(5);
+      expect(Buffer.concat(chunks).toString('utf8')).toBe('hello');
+      expect(localDev.readStreamCalls).toEqual([FILE_ID]);
+    });
+
+    it('кидает AccessDeniedException PROJECT_ACCESS_DENIED без обращения к диску при отсутствии доступа', async () => {
+      localDev.files.set(FILE_ID, storedFile);
+
+      await expect(service.readDevFileStreamForUser(FILE_ID, MEMBER_USER_ID)).rejects.toMatchObject({
+        code: ErrorCodes.PROJECT_ACCESS_DENIED,
+        value: FILE_ID,
+      });
+      expect(localDev.readStreamCalls).toHaveLength(0);
+    });
+
+    it('кидает NotFoundException ATTACHMENT_NOT_FOUND, если поток вернул null', async () => {
+      repo.devFileAccess.add(`${FILE_ID}:${HEAD_USER_ID}`);
+
+      await expect(service.readDevFileStreamForUser(FILE_ID, HEAD_USER_ID)).rejects.toMatchObject({
         code: ErrorCodes.ATTACHMENT_NOT_FOUND,
         value: FILE_ID,
       });

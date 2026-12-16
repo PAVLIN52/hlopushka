@@ -320,5 +320,47 @@ describe('CalendarService — персональная webcal://-подписк�
       expect(unfolded).not.toContain('BEGIN:VEVENT');
       expect(unfolded).toContain('END:VCALENDAR\r\n');
     });
+
+    it('нормализует переносы строк в имени пользователя и названиях без падения генерации фида', async () => {
+      const token = 'e'.repeat(64);
+      repo.tokens.set(USER_ID, token);
+      repo.users.set(USER_ID, { id: USER_ID, name: 'Анна\r\nX-EVIL:1', email: USER_EMAIL });
+      repo.feedData.set(USER_ID, {
+        events: [
+          {
+            id: 'evt-crlf',
+            title: 'Смена\r\nATTENDEE:mailto:evil@example.com',
+            description: 'Описание',
+            location: 'Павильон\nX-LOC:1',
+            startAt: new Date('2026-12-10T10:00:00.000Z'),
+            endAt: new Date('2026-12-10T12:00:00.000Z'),
+            allDay: false,
+            sequence: 0,
+            project: { id: 'proj-1', title: 'Клип\r\n2' },
+          },
+        ],
+        tasks: [
+          {
+            id: 'task-crlf',
+            title: 'Монтаж\nфинал',
+            description: null,
+            stage: Stage.IN_PROGRESS,
+            deadline: new Date('2026-12-11T15:00:00.000Z'),
+            version: 1,
+            project: { id: 'proj-1', title: 'Клип\r\n2' },
+          },
+        ],
+      });
+
+      const ics = await service.buildUserFeedIcs(`${token}.ics`);
+      const lines = unfoldIcs(ics).split('\r\n');
+
+      expect(lines).toContain('X-WR-CALNAME:Хлопушка — Анна X-EVIL:1');
+      expect(lines).toContain('SUMMARY:[Клип 2] Смена ATTENDEE:mailto:evil@example.com');
+      expect(lines).toContain('LOCATION:Павильон X-LOC:1');
+      expect(lines).toContain('SUMMARY:[Дедлайн · Клип 2] Монтаж финал');
+      expect(lines).not.toContain('X-EVIL:1');
+      expect(lines).not.toContain('ATTENDEE:mailto:evil@example.com');
+    });
   });
 });

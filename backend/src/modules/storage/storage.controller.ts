@@ -1,16 +1,26 @@
-import { Controller, Delete, Get, HttpCode, HttpStatus, Param } from '@nestjs/common';
+import { Controller, Delete, Get, HttpCode, HttpStatus, Inject, Param, Res } from '@nestjs/common';
+import { Response } from 'express';
 
 import { GoogleAuthUrlDto, ProjectAction, StudioStorageStatusDto } from '@hlopushka/shared';
 
 import { AuthenticatedUser, CurrentUser } from '@/common/decorators/current-user.decorator';
 import { StudioAccess } from '@/common/decorators/studio-access.decorator';
+import { APP_CONFIG, AppConfig } from '@/config/app.config';
 
-import { StorageService } from './storage.service';
+import {
+  GOOGLE_OAUTH_NONCE_COOKIE,
+  GOOGLE_OAUTH_NONCE_COOKIE_PATH,
+  GOOGLE_OAUTH_NONCE_TTL_MS,
+  StorageService,
+} from './storage.service';
 
 /** HTTP-эндпоинты управления подключением облачного хранилища студии. */
 @Controller('studios/:studioId/storage')
 export class StorageController {
-  constructor(private readonly storage: StorageService) {}
+  constructor(
+    private readonly storage: StorageService,
+    @Inject(APP_CONFIG) private readonly config: AppConfig,
+  ) {}
 
   @Get()
   @StudioAccess(ProjectAction.VIEW)
@@ -23,8 +33,17 @@ export class StorageController {
   public getGoogleAuthUrl(
     @Param('studioId') studioId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Res({ passthrough: true }) res: Response,
   ): GoogleAuthUrlDto {
-    return this.storage.getGoogleAuthUrl(studioId, user.id);
+    const { authUrl, nonce } = this.storage.createGoogleAuthFlow(studioId, user.id);
+    res.cookie(GOOGLE_OAUTH_NONCE_COOKIE, nonce, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: this.config.isProduction,
+      path: GOOGLE_OAUTH_NONCE_COOKIE_PATH,
+      maxAge: GOOGLE_OAUTH_NONCE_TTL_MS,
+    });
+    return { authUrl };
   }
 
   @Delete()

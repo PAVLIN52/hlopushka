@@ -196,9 +196,13 @@ describe('AiService — BYOK Gemini API-ключи студий и выбор а
       expect(saved?.keyHint).toBe('...7777');
       expect(saved?.model).toBe(ALLOWED_GEMINI_MODELS[0]);
       expect(saved?.connectedById).toBe(HEAD_USER_ID);
-      expect(saved?.encryptedApiKey).toMatch(/^v1:/);
+      expect(saved?.encryptedApiKey).toMatch(/^v2:/);
       expect(saved?.encryptedApiKey).not.toContain(plainKey);
-      expect(cipher.decrypt(saved!.encryptedApiKey)).toBe(plainKey);
+      expect(cipher.decrypt(saved!.encryptedApiKey, `studio-ai:${STUDIO_ID}`)).toBe(plainKey);
+      expect(() => cipher.decrypt(saved!.encryptedApiKey)).toThrow(ValidationException);
+      expect(() =>
+        cipher.decrypt(saved!.encryptedApiKey, `studio-ai:${OTHER_STUDIO_ID}`),
+      ).toThrow(ValidationException);
 
       expect(status).toEqual({
         connected: true,
@@ -327,7 +331,7 @@ describe('AiService — BYOK Gemini API-ключи студий и выбор а
         id: 'ai-conn-1',
         studioId: STUDIO_ID,
         provider: 'gemini',
-        encryptedApiKey: cipher.encrypt(studioKey),
+        encryptedApiKey: cipher.encrypt(studioKey, `studio-ai:${STUDIO_ID}`),
         keyHint: '...1111',
         model: 'gemini-3-flash-preview',
         connectedById: HEAD_USER_ID,
@@ -374,6 +378,47 @@ describe('AiService — BYOK Gemini API-ключи студий и выбор а
         'Content-Type': 'application/json',
         'x-goog-api-key': studioKey,
       });
+    });
+
+    it('при несовпадении AAD (подмена шифротекста из другой студии) деградирует на FallbackHeuristicAiAnalyzer', async () => {
+      const warnSpy = jest.spyOn(AppLogger.getInstance(), 'warn').mockImplementation(() => {});
+      repo.connections.set(STUDIO_ID, {
+        id: 'ai-conn-swapped',
+        studioId: STUDIO_ID,
+        provider: 'gemini',
+        encryptedApiKey: cipher.encrypt('AIzaSyOtherStudioKey9999', `studio-ai:${OTHER_STUDIO_ID}`),
+        keyHint: '...9999',
+        model: 'gemini-3.5-flash-lite',
+        connectedById: HEAD_USER_ID,
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+
+      const analyzer = await service.resolveAnalyzerForStudio(STUDIO_ID);
+
+      expect(analyzer).toBeInstanceOf(FallbackHeuristicAiAnalyzer);
+      expect(analyzer.providerName).toBe('heuristic');
+      expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it('прозрачно расшифровывает legacy v1-ключ без AAD для обратной совместимости при обновлении', async () => {
+      const legacyKey = 'AIzaSyLegacyV1StudioKey8888';
+      repo.connections.set(STUDIO_ID, {
+        id: 'ai-conn-legacy',
+        studioId: STUDIO_ID,
+        provider: 'gemini',
+        encryptedApiKey: cipher.encrypt(legacyKey),
+        keyHint: '...8888',
+        model: 'gemini-3-flash-preview',
+        connectedById: HEAD_USER_ID,
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+
+      const analyzer = await service.resolveAnalyzerForStudio(STUDIO_ID);
+
+      expect(analyzer).toBeInstanceOf(GeminiAiProvider);
+      expect(analyzer.providerName).toBe('gemini');
     });
 
     it('при повреждённом шифротексте в БД безопасно деградирует на FallbackHeuristicAiAnalyzer', async () => {

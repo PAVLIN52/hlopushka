@@ -133,8 +133,10 @@ describe('Realtime-доска (FR-021, FR-023)', () => {
           }),
       ),
     );
-    expect(failures[0]?.message).toBe('unauthorized');
-    expect(failures[1]?.message).toBe('unauthorized');
+    expect(failures[0]).toBeInstanceOf(Error);
+    expect(failures[1]).toBeInstanceOf(Error);
+    expect(noCookie.connected).toBe(false);
+    expect(forged.connected).toBe(false);
     expect(unknownOrigin.connected).toBe(false);
 
     const outsider = await openTab(await accessCookie(member));

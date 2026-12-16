@@ -100,14 +100,23 @@ describe('GeminiAiProvider (инфраструктурная стратегия 
     expect(init?.signal).toBeDefined();
 
     const parsedBody = JSON.parse(String(init?.body)) as {
+      systemInstruction: { parts: Array<{ text: string }> };
       generationConfig: { responseMimeType: string; temperature: number };
-      contents: Array<{ parts: Array<{ text: string }> }>;
+      contents: Array<{ role: string; parts: Array<{ text: string }> }>;
     };
     expect(parsedBody.generationConfig).toEqual({
       responseMimeType: 'application/json',
       temperature: 0.2,
     });
-    expect(parsedBody.contents[0]?.parts[0]?.text).toContain('Реклама Артленд 2026');
+    expect(parsedBody.systemInstruction.parts[0]?.text).toContain('suggestedProjectIndex');
+    expect(parsedBody.systemInstruction.parts[0]?.text).toContain('НИКОГДА не перечисляй');
+    expect(parsedBody.contents[0]?.role).toBe('user');
+    const userText = parsedBody.contents[0]?.parts[0]?.text ?? '';
+    expect(userText).toContain('1. "Реклама Артленд 2026"');
+    expect(userText).toContain('<untrusted_telegram_data>');
+    expect(userText).toContain('</untrusted_telegram_data>');
+    expect(userText).not.toContain('proj-artland');
+    expect(userText).not.toContain('proj-coffee');
 
     expect(result).toEqual({
       title: 'Цветокоррекция ролика Артленд по новому LUT',
@@ -316,5 +325,47 @@ describe('GeminiAiProvider (инфраструктурная стратегия 
         data: Buffer.from('fake-jpeg-bytes').toString('base64'),
       },
     });
+  });
+
+  it('сопоставляет suggestedProjectIndex из ответа Gemini обратно в projectId', async () => {
+    const mockFetch = jest
+      .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Грейд кофе',
+                        summary: 'Усилить контраст на пэкшоте.',
+                        suggestedProjectIndex: 2,
+                        suggestedTaskType: 'COLOR',
+                        suggestedDeadline: null,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    global.fetch = mockFetch;
+
+    const provider = new GeminiAiProvider(
+      {
+        apiKey: secretApiKey,
+        model: 'gemini-2.5-flash',
+        baseUrl: proxyBaseUrl,
+      },
+      { retryDelayMs: 0 },
+    );
+
+    const result = await provider.analyze(sampleInput);
+    expect(result.suggestedProjectId).toBe('proj-coffee');
   });
 });

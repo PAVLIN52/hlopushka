@@ -1,4 +1,5 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Inject, Post, Req, Res } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { CookieOptions, Request, Response } from 'express';
 
 import { AuthResponse } from '@hlopushka/shared';
@@ -21,12 +22,18 @@ export class AuthController {
   ) {}
 
   @Public()
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 500 : 10) },
+  })
   @Post('register')
   public async register(@Body() dto: RegisterDto, @Res({ passthrough: true }) res: Response): Promise<AuthResponse> {
     return this.respond(await this.auth.register(dto), res);
   }
 
   @Public()
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 500 : 15) },
+  })
   @Post('login')
   @HttpCode(HttpStatus.OK)
   public async login(@Body() dto: LoginDto, @Res({ passthrough: true }) res: Response): Promise<AuthResponse> {
@@ -34,6 +41,9 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({
+    default: { ttl: 60_000, limit: () => (process.env.NODE_ENV === 'test' ? 500 : 30) },
+  })
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   public async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<AuthResponse> {

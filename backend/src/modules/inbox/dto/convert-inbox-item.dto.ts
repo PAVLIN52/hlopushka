@@ -1,5 +1,13 @@
 import { Transform } from 'class-transformer';
-import { IsEnum, IsISO8601, IsOptional, IsString, IsUUID, Length } from 'class-validator';
+import {
+  IsEnum,
+  IsISO8601,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Length,
+  MaxLength,
+} from 'class-validator';
 
 import { ConvertInboxItemToTaskDto, Priority, TaskType } from '@hlopushka/shared';
 
@@ -15,6 +23,7 @@ export class ConvertInboxItemDto implements ConvertInboxItemToTaskDto {
 
   @IsOptional()
   @IsString({ message: 'Описание задачи должно быть строкой' })
+  @MaxLength(10_000, { message: 'Описание задачи должно содержать не более 10000 символов' })
   public description?: string;
 
   @IsOptional()

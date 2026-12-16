@@ -188,11 +188,9 @@ describe('Стратегии экспорта календаря RFC 5545 (Strat
       expect(ics).toContain('DESCRIPTION:Строка 1\\, часть\\; тест\\\\1\\nСтрока 2\\nСтрока 3\r\n');
     });
 
-    it('блокирует CRLF-инъекции в uid, summary, location, organizer.email и attendee.email', () => {
+    it('блокирует CRLF-инъекции в протокольных полях uid, organizer.email и attendee.email', () => {
       const dangerousCases: Partial<ICalendarVEvent>[] = [
         { uid: 'evt-1\r\nSTATUS:CANCELLED' },
-        { summary: 'Смена\r\nATTENDEE:mailto:evil@example.com' },
-        { location: 'Павильон 1\nX-INJECTED:1' },
         { organizer: { name: 'Руководитель', email: 'head@studio.ru\r\nX-BAD:1' } },
         {
           attendees: [
@@ -210,6 +208,37 @@ describe('Стратегии экспорта календаря RFC 5545 (Strat
           }),
         ).toThrow(ValidationException);
       }
+    });
+
+    it('нормализует CR/LF в пробелы для отображаемых полей без выброса ValidationException', () => {
+      const ics = unfoldIcs(
+        feedStrategy.export({
+          calendarName: 'Хлопушка\r\nX-CAL-INJECTED:1',
+          method: 'PUBLISH',
+          events: [
+            createEvent({
+              summary: 'Смена\r\nATTENDEE:mailto:evil@example.com',
+              location: 'Павильон 1\nX-INJECTED:1',
+              organizer: { name: 'Иван\r\nПетров', email: 'head@studio.ru' },
+              attendees: [
+                { name: 'Аня\n\rСмирнова', email: 'anya@studio.ru', partstat: 'ACCEPTED' },
+              ],
+            }),
+          ],
+        }),
+      );
+
+      const lines = ics.split('\r\n');
+      expect(lines).toContain('X-WR-CALNAME:Хлопушка X-CAL-INJECTED:1');
+      expect(lines).toContain('SUMMARY:Смена ATTENDEE:mailto:evil@example.com');
+      expect(lines).toContain('LOCATION:Павильон 1 X-INJECTED:1');
+      expect(lines).toContain('ORGANIZER;CN="Иван Петров":mailto:head@studio.ru');
+      expect(lines).toContain(
+        'ATTENDEE;CN="Аня Смирнова";RSVP=TRUE;PARTSTAT=ACCEPTED:mailto:anya@studio.ru',
+      );
+      expect(lines).not.toContain('X-CAL-INJECTED:1');
+      expect(lines).not.toContain('ATTENDEE:mailto:evil@example.com');
+      expect(lines).not.toContain('X-INJECTED:1');
     });
   });
 

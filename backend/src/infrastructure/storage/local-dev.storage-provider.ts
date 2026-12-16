@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { promises as fs, rmSync } from 'node:fs';
+import { createReadStream, promises as fs, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
@@ -40,6 +40,15 @@ const SAFE_FILE_ID_PATTERN = /^[0-9a-f-]{8,64}$/i;
 const CONTENT_RANGE_PATTERN = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const RESUMABLE_CHUNK_SIZE_BYTES = 16 * 1024 * 1024;
 const RESUMABLE_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const RESUMABLE_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+const DEV_DIR_MODE = 0o700;
+const DEV_FILE_MODE = 0o600;
+
+/** Максимальное количество одновременных resumable-сессий локального dev-хранилища. */
+export const MAX_ACTIVE_RESUMABLE_SESSIONS = 200;
+
+/** Максимальный размер файла для буферизованного чтения в RAM через `readDevFile`. */
+export const MAX_BUFFERED_DEV_FILE_BYTES = 50 * 1024 * 1024;
 
 interface IDevFileMetadata {
   readonly fileId: string;
@@ -59,6 +68,8 @@ interface ILocalResumableSession {
   readonly expectedSizeBytes: number;
   receivedBytes: number;
   completed: boolean;
+  activeWriters: number;
+  finalizing: boolean;
   readonly expiresAt: number;
 }
 
@@ -75,6 +86,14 @@ export interface IDevStoredFile {
   readonly mimeType: string;
   readonly sizeBytes: number;
   readonly buffer: Buffer;
+}
+
+/** Потоковое представление файла из локального dev-хранилища без буферизации в RAM. */
+export interface IDevStoredFileStream {
+  readonly stream: Readable;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
 }
 
 /** Результат записи чанка в resumable-сессию локального dev-хранилища. */
@@ -188,6 +207,7 @@ export class LocalDevStorageProvider implements IStorageProvider {
   private readonly pendingInputs = new Map<string, IEnsureProjectFolderInput>();
   private readonly resumableSessions = new Map<string, ILocalResumableSession>();
   private readonly folderProxy: StorageFolderCacheProxy;
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(@Inject(APP_CONFIG) private readonly config: AppConfig) {
     const realResolver: IStorageFolderResolver = {
@@ -197,6 +217,10 @@ export class LocalDevStorageProvider implements IStorageProvider {
       },
     };
     this.folderProxy = new StorageFolderCacheProxy(realResolver);
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpiredSessions();
+    }, RESUMABLE_SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref();
   }
 
   /** Возвращает виртуальную папку проекта, кэшируя результат через `StorageFolderCacheProxy`. */
@@ -232,9 +256,12 @@ export class LocalDevStorageProvider implements IStorageProvider {
     };
 
     try {
-      await fs.mkdir(this.baseDir, { recursive: true });
-      await fs.writeFile(dataPath, input.buffer);
-      await fs.writeFile(metaPath, JSON.stringify(metadata), 'utf8');
+      await this.ensureBaseDir();
+      await fs.writeFile(dataPath, input.buffer, { mode: DEV_FILE_MODE });
+      await fs.writeFile(metaPath, JSON.stringify(metadata), {
+        encoding: 'utf8',
+        mode: DEV_FILE_MODE,
+      });
     } catch {
       await this.unlinkIfExists(dataPath);
       await this.unlinkIfExists(metaPath);
@@ -260,13 +287,23 @@ export class LocalDevStorageProvider implements IStorageProvider {
   public async initiateResumableUpload(
     input: IInitiateResumableUploadInput,
   ): Promise<IResumableUploadInitResult> {
+    await this.sweepExpiredSessions();
+
+    if (this.resumableSessions.size >= MAX_ACTIVE_RESUMABLE_SESSIONS) {
+      throw new ValidationException(
+        'Превышено максимальное количество активных сессий загрузки',
+        { limit: MAX_ACTIVE_RESUMABLE_SESSIONS },
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const providerSessionId = randomUUID();
     const fileId = randomUUID();
     const tempPath = path.join(this.baseDir, `partial-${providerSessionId}.tmp`);
 
     try {
-      await fs.mkdir(this.baseDir, { recursive: true });
-      await fs.writeFile(tempPath, Buffer.alloc(0));
+      await this.ensureBaseDir();
+      await fs.writeFile(tempPath, Buffer.alloc(0), { mode: DEV_FILE_MODE });
     } catch {
       await this.unlinkIfExists(tempPath);
       throw new CustomException(
@@ -286,6 +323,8 @@ export class LocalDevStorageProvider implements IStorageProvider {
       expectedSizeBytes: input.sizeBytes,
       receivedBytes: 0,
       completed: false,
+      activeWriters: 0,
+      finalizing: false,
       expiresAt: Date.now() + RESUMABLE_SESSION_TTL_MS,
     });
 
@@ -299,8 +338,8 @@ export class LocalDevStorageProvider implements IStorageProvider {
   }
 
   /**
-   * Записывает очередной фрагмент данных в временный файл resumable-сессии по смещению
-   * из заголовка `Content-Range` (или с позиции `0` при одноразовом `PUT`) потоково,
+   * Записывает очередной фрагмент данных в временный файл resumable-сессии строго
+   * последовательно (`startOffset === session.receivedBytes`) и потоково,
    * без буферизации всего файла в оперативной памяти.
    */
   public async writeResumableChunk(
@@ -310,69 +349,107 @@ export class LocalDevStorageProvider implements IStorageProvider {
   ): Promise<ILocalDevChunkResult> {
     const session = await this.requireActiveResumableSession(providerSessionId);
 
+    if (session.finalizing) {
+      throw new ValidationException(
+        'Сессия загрузки уже финализируется',
+        providerSessionId,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    if (session.activeWriters > 0) {
+      throw new ValidationException(
+        'В сессию загрузки уже выполняется запись другого фрагмента',
+        providerSessionId,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
+    if (session.completed) {
+      throw new ValidationException(
+        'Загрузка файла уже завершена',
+        providerSessionId,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const parsedRange =
       contentRange && contentRange.trim().length > 0
         ? parseContentRange(contentRange, session.expectedSizeBytes)
         : null;
     const startOffset = parsedRange ? parsedRange.start : 0;
+
+    if (startOffset !== session.receivedBytes) {
+      throw new ValidationException(
+        'Требуется последовательная загрузка чанков без пропусков и перекрытий',
+        { startOffset, expectedOffset: session.receivedBytes },
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const expectedChunkLength = parsedRange ? parsedRange.end - parsedRange.start + 1 : null;
     const maxAllowedBytes =
       expectedChunkLength !== null
         ? expectedChunkLength
         : session.expectedSizeBytes - startOffset;
 
-    let written = 0;
-    const fileHandle = await fs.open(session.tempPath, 'r+');
+    session.activeWriters += 1;
     try {
-      let writeOffset = startOffset;
+      let written = 0;
+      const fileHandle = await fs.open(session.tempPath, 'r+');
+      try {
+        let writeOffset = startOffset;
 
-      if (Buffer.isBuffer(source)) {
-        if (source.length > maxAllowedBytes) {
-          throw new ValidationException(
-            'Размер загружаемого фрагмента превышает ожидаемый размер файла',
-            { received: source.length, expected: maxAllowedBytes },
-            ErrorCodes.VALIDATION,
-          );
-        }
-        written += await this.writeBufferAt(fileHandle, source, writeOffset);
-      } else {
-        for await (const rawChunk of source) {
-          const chunk = Buffer.isBuffer(rawChunk)
-            ? rawChunk
-            : Buffer.from(rawChunk as Uint8Array | string);
-          if (written + chunk.length > maxAllowedBytes) {
+        if (Buffer.isBuffer(source)) {
+          if (source.length > maxAllowedBytes) {
             throw new ValidationException(
               'Размер загружаемого фрагмента превышает ожидаемый размер файла',
-              { received: written + chunk.length, expected: maxAllowedBytes },
+              { received: source.length, expected: maxAllowedBytes },
               ErrorCodes.VALIDATION,
             );
           }
-          const delta = await this.writeBufferAt(fileHandle, chunk, writeOffset);
-          writeOffset += delta;
-          written += delta;
+          written += await this.writeBufferAt(fileHandle, source, writeOffset);
+        } else {
+          for await (const rawChunk of source) {
+            const chunk = Buffer.isBuffer(rawChunk)
+              ? rawChunk
+              : Buffer.from(rawChunk as Uint8Array | string);
+            if (written + chunk.length > maxAllowedBytes) {
+              throw new ValidationException(
+                'Размер загружаемого фрагмента превышает ожидаемый размер файла',
+                { received: written + chunk.length, expected: maxAllowedBytes },
+                ErrorCodes.VALIDATION,
+              );
+            }
+            const delta = await this.writeBufferAt(fileHandle, chunk, writeOffset);
+            writeOffset += delta;
+            written += delta;
+          }
         }
+      } finally {
+        await fileHandle.close();
       }
+
+      if (expectedChunkLength !== null && written !== expectedChunkLength) {
+        throw new ValidationException(
+          'Размер переданного чанка не соответствует заголовку Content-Range',
+          { written, expected: expectedChunkLength },
+          ErrorCodes.VALIDATION,
+        );
+      }
+
+      session.receivedBytes = startOffset + written;
+      session.completed = session.receivedBytes >= session.expectedSizeBytes;
+
+      return {
+        completed: session.completed,
+        receivedBytes: session.receivedBytes,
+        totalBytes: session.expectedSizeBytes,
+        ...(session.completed ? { providerFileId: session.fileId } : {}),
+      };
     } finally {
-      await fileHandle.close();
+      session.activeWriters -= 1;
     }
-
-    if (expectedChunkLength !== null && written !== expectedChunkLength) {
-      throw new ValidationException(
-        'Размер переданного чанка не соответствует заголовку Content-Range',
-        { written, expected: expectedChunkLength },
-        ErrorCodes.VALIDATION,
-      );
-    }
-
-    session.receivedBytes = Math.max(session.receivedBytes, startOffset + written);
-    session.completed = session.receivedBytes >= session.expectedSizeBytes;
-
-    return {
-      completed: session.completed,
-      receivedBytes: session.receivedBytes,
-      totalBytes: session.expectedSizeBytes,
-      ...(session.completed ? { providerFileId: session.fileId } : {}),
-    };
   }
 
   /**
@@ -393,6 +470,14 @@ export class LocalDevStorageProvider implements IStorageProvider {
 
     const session = await this.requireActiveResumableSession(providerSessionId);
 
+    if (session.finalizing || session.activeWriters > 0) {
+      throw new ValidationException(
+        'Сессия загрузки занята активной записью или уже финализируется',
+        providerSessionId,
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     if (!session.completed) {
       throw new ValidationException(
         'Загрузка файла ещё не завершена',
@@ -409,6 +494,14 @@ export class LocalDevStorageProvider implements IStorageProvider {
       );
     }
 
+    if (session.receivedBytes !== input.expectedSizeBytes) {
+      throw new ValidationException(
+        'Размер загруженного файла не соответствует заявленному',
+        { actualSize: session.receivedBytes, expectedSize: input.expectedSizeBytes },
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const dataPath = this.resolveDataPath(session.fileId);
     const metaPath = this.resolveMetaPath(session.fileId);
     const metadata: IDevFileMetadata = {
@@ -419,10 +512,15 @@ export class LocalDevStorageProvider implements IStorageProvider {
       sizeBytes: session.receivedBytes,
     };
 
+    session.finalizing = true;
     try {
       await fs.rename(session.tempPath, dataPath);
-      await fs.writeFile(metaPath, JSON.stringify(metadata), 'utf8');
+      await fs.writeFile(metaPath, JSON.stringify(metadata), {
+        encoding: 'utf8',
+        mode: DEV_FILE_MODE,
+      });
     } catch {
+      session.finalizing = false;
       await this.unlinkIfExists(dataPath);
       await this.unlinkIfExists(metaPath);
       throw new CustomException(
@@ -458,7 +556,50 @@ export class LocalDevStorageProvider implements IStorageProvider {
     await this.unlinkIfExists(session.tempPath);
   }
 
-  /** Читает ранее загруженный dev-файл с диска для выдачи по `GET /api/storage/dev-files/:fileId`. */
+  /**
+   * Открывает поток чтения ранее загруженного dev-файла с диска без буферизации в RAM.
+   * Возвращает `null`, если файл не найден или не является обычным файлом.
+   */
+  public async readDevFileStream(fileId: string): Promise<IDevStoredFileStream | null> {
+    if (!SAFE_FILE_ID_PATTERN.test(fileId)) {
+      return null;
+    }
+
+    const dataPath = this.resolveDataPath(fileId);
+    const metaPath = this.resolveMetaPath(fileId);
+
+    try {
+      const [rawMeta, stat] = await Promise.all([
+        fs.readFile(metaPath, 'utf8'),
+        fs.lstat(dataPath),
+      ]);
+      if (!stat.isFile()) {
+        return null;
+      }
+
+      const meta = JSON.parse(rawMeta) as IDevFileMetadata;
+      return {
+        stream: createReadStream(dataPath),
+        fileName: meta.fileName,
+        mimeType: meta.mimeType,
+        sizeBytes: stat.size,
+      };
+    } catch (err: unknown) {
+      if (isEnoent(err)) {
+        return null;
+      }
+      throw new CustomException(
+        'Не удалось прочитать файл из локального dev-хранилища',
+        null,
+        ErrorCodes.STORAGE_PROVIDER_ERROR,
+      );
+    }
+  }
+
+  /**
+   * Читает ранее загруженный dev-файл в память (ограничено `MAX_BUFFERED_DEV_FILE_BYTES`).
+   * Для больших файлов используйте `readDevFileStream`.
+   */
   public async readDevFile(fileId: string): Promise<IDevStoredFile> {
     if (!SAFE_FILE_ID_PATTERN.test(fileId)) {
       throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
@@ -468,6 +609,18 @@ export class LocalDevStorageProvider implements IStorageProvider {
     const metaPath = this.resolveMetaPath(fileId);
 
     try {
+      const stat = await fs.lstat(dataPath);
+      if (!stat.isFile()) {
+        throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
+      }
+      if (stat.size > MAX_BUFFERED_DEV_FILE_BYTES) {
+        throw new ValidationException(
+          'Файл превышает лимит чтения в память; используйте потоковое чтение',
+          { sizeBytes: stat.size, maxBytes: MAX_BUFFERED_DEV_FILE_BYTES },
+          ErrorCodes.FILE_TOO_LARGE,
+        );
+      }
+
       const [rawMeta, buffer] = await Promise.all([
         fs.readFile(metaPath, 'utf8'),
         fs.readFile(dataPath),
@@ -481,6 +634,9 @@ export class LocalDevStorageProvider implements IStorageProvider {
         buffer,
       };
     } catch (err: unknown) {
+      if (err instanceof CustomException) {
+        throw err;
+      }
       if (isEnoent(err)) {
         throw new NotFoundException('Файл не найден', fileId, ErrorCodes.ATTACHMENT_NOT_FOUND);
       }
@@ -512,11 +668,36 @@ export class LocalDevStorageProvider implements IStorageProvider {
     this.folderProxy.invalidatePrefix(`${studioId}:`);
   }
 
+  /** Удаляет просроченные resumable-сессии из памяти и их временные `partial-*.tmp` файлы. */
+  public async sweepExpiredSessions(now = Date.now()): Promise<number> {
+    const expired: ILocalResumableSession[] = [];
+    for (const [sessionId, session] of this.resumableSessions) {
+      if (session.expiresAt <= now && session.activeWriters === 0 && !session.finalizing) {
+        this.resumableSessions.delete(sessionId);
+        expired.push(session);
+      }
+    }
+
+    for (const session of expired) {
+      try {
+        await this.unlinkIfExists(session.tempPath);
+      } catch {
+        // Игнорируем сбой удаления временного файла при фоновой очистке.
+      }
+    }
+
+    return expired.length;
+  }
+
   /**
-   * Детерминированно очищает кэш прокси и удаляет все незавершённые временные файлы
-   * resumable-сессий (принцип IV).
+   * Детерминированно останавливает фоновый таймер очистки, очищает кэш прокси и удаляет
+   * все незавершённые временные файлы resumable-сессий (принцип IV).
    */
   public dispose(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     this.folderProxy.dispose();
     for (const session of this.resumableSessions.values()) {
       try {
@@ -526,6 +707,15 @@ export class LocalDevStorageProvider implements IStorageProvider {
       }
     }
     this.resumableSessions.clear();
+  }
+
+  private async ensureBaseDir(): Promise<void> {
+    await fs.mkdir(this.baseDir, { recursive: true, mode: DEV_DIR_MODE });
+    try {
+      await fs.chmod(this.baseDir, DEV_DIR_MODE);
+    } catch {
+      // Best-effort: на некоторых ФС chmod может не поддерживаться.
+    }
   }
 
   private async requireActiveResumableSession(

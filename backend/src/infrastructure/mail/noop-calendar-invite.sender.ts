@@ -6,6 +6,13 @@ import { ICalendarInviteEmail, ICalendarInviteSender } from './calendar-invite-s
 
 const LOG_CONTEXT = 'Mail';
 
+const ANSI_ESCAPE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-_]/g;
+const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f]+/g;
+
+function sanitizeLogSubject(subject: string): string {
+  return subject.replace(ANSI_ESCAPE_PATTERN, '').replace(CONTROL_CHARS_PATTERN, ' ').trim();
+}
+
 /**
  * Заглушка отправителя календарных приглашений при незаданном `SMTP_HOST`.
  *
@@ -20,8 +27,9 @@ export class NoopCalendarInviteSender implements ICalendarInviteSender, OnModule
   public async sendInvite(payload: ICalendarInviteEmail): Promise<void> {
     if (payload.to.length === 0) return;
 
+    const safeSubject = sanitizeLogSubject(payload.subject);
     this.logger.log(
-      `SMTP не настроен: пропущена отправка ${payload.method} «${payload.subject}» (получателей: ${payload.to.length})`,
+      `SMTP не настроен: пропущена отправка ${payload.method} «${safeSubject}» (получателей: ${payload.to.length})`,
       LOG_CONTEXT,
     );
   }
