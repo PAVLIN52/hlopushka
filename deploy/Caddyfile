@@ -1,0 +1,21 @@
+# Конфигурация Caddy 2 для «Хлопушки» с автоматическим Let's Encrypt HTTPS.
+# Задайте APP_DOMAIN в .env (например, 34-0-240-96.sslip.io или app.domain.by).
+
+{$APP_DOMAIN} {
+	encode zstd gzip
+
+	@backend path /api/* /socket.io/*
+	handle @backend {
+		reverse_proxy backend:4000
+	}
+
+	handle {
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "SAMEORIGIN"
+			Referrer-Policy "strict-origin-when-cross-origin"
+			-Server
+		}
+		reverse_proxy frontend:3000
+	}
+}
