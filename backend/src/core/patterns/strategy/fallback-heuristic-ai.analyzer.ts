@@ -75,6 +75,7 @@ const ISO_DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_DATE_IN_TEXT_PATTERN = /(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)/g;
 const RU_DATE_IN_TEXT_PATTERN = /(?<!\d)(\d{2})\.(\d{2})\.(\d{4})(?!\d)/g;
 const CODE_FENCE_PATTERN = /```(?:json)?\s*([\s\S]*?)```/i;
+const BARE_URL_PATTERN = /^https?:\/\/\S+$/i;
 
 /** Нормализует строку для регистронезависимого сопоставления (включая `ё` → `е`). */
 function normalizeForMatch(value: string): string {
@@ -492,7 +493,7 @@ export class FallbackHeuristicAiAnalyzer implements IAiMessageAnalyzer {
   /** Выполняет детерминированный разбор сообщений по локальным правилам и ключевым словам. */
   public async analyze(input: IAiMessageAnalysisInput): Promise<IAiMessageAnalysisResult> {
     const title = this.extractTitle(input);
-    const summary = this.buildSummary(input);
+    const summary = this.buildSummary(input, title);
     const combinedText = this.buildCombinedSearchText(input);
     const suggestedProjectId = this.resolveProjectId(input, combinedText);
     const suggestedTaskType = detectTaskType(combinedText);
@@ -508,13 +509,18 @@ export class FallbackHeuristicAiAnalyzer implements IAiMessageAnalyzer {
   }
 
   private extractTitle(input: IAiMessageAnalysisInput): string {
+    let firstBareUrl: string | null = null;
+
     for (const message of input.messages) {
       const lines = message.text.split(/\r?\n/);
       for (const rawLine of lines) {
         const cleaned = rawLine.replace(/\s+/g, ' ').trim();
-        if (cleaned.length > 0) {
-          return truncateText(cleaned, MAX_TITLE_LENGTH);
+        if (cleaned.length === 0) continue;
+        if (BARE_URL_PATTERN.test(cleaned)) {
+          firstBareUrl ??= cleaned;
+          continue;
         }
+        return truncateText(cleaned, MAX_TITLE_LENGTH);
       }
     }
 
@@ -528,11 +534,17 @@ export class FallbackHeuristicAiAnalyzer implements IAiMessageAnalyzer {
       }
     }
 
+    if (firstBareUrl) {
+      return truncateText(firstBareUrl, MAX_TITLE_LENGTH);
+    }
+
     return DEFAULT_TITLE;
   }
 
-  private buildSummary(input: IAiMessageAnalysisInput): string {
+  private buildSummary(input: IAiMessageAnalysisInput, title: string): string {
+    const normalizedTitle = title.trim().toLowerCase();
     const segments: string[] = [];
+    let sawAnyContent = false;
 
     for (const message of input.messages) {
       const cleanedLines = message.text
@@ -548,9 +560,16 @@ export class FallbackHeuristicAiAnalyzer implements IAiMessageAnalyzer {
         continue;
       }
 
+      sawAnyContent = true;
+
+      const textBody = cleanedLines.join(' ');
+      if (attachmentList.length === 0 && textBody.toLowerCase() === normalizedTitle) {
+        continue;
+      }
+
       const parts: string[] = [];
-      if (cleanedLines.length > 0) {
-        parts.push(cleanedLines.join(' '));
+      if (textBody.length > 0) {
+        parts.push(textBody);
       }
       if (attachmentList.length > 0) {
         parts.push(`[Файлы: ${attachmentList.join(', ')}]`);
@@ -562,7 +581,7 @@ export class FallbackHeuristicAiAnalyzer implements IAiMessageAnalyzer {
     }
 
     if (segments.length === 0) {
-      return DEFAULT_TITLE;
+      return sawAnyContent ? '' : DEFAULT_TITLE;
     }
 
     const joined = segments.join('\n');

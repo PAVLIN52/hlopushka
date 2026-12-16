@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { TelegramLinkKind } from '@prisma/client';
@@ -6,6 +6,7 @@ import { TelegramLinkKind } from '@prisma/client';
 import {
   InboxSource,
   InboxStatus,
+  StorageProvider,
   StudioRole,
   StudioTelegramStatusDto,
   TaskType,
@@ -53,15 +54,21 @@ const BUFFER_TTL_MS = 24 * 60 * 60 * 1000;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BUFFER_FETCH_COUNT = 20;
 const MAX_PICKER_PROJECTS = 20;
+const DEFAULT_PRIVATE_BATCH_DEBOUNCE_MS = 1500;
+const MAX_PRIVATE_BATCH_MESSAGES = 20;
 const POLLING_TIMEOUT_SECONDS = 25;
 const POLLING_ERROR_BACKOFF_MS = 3000;
 const TELEGRAM_SUBFOLDER = 'Telegram';
 const DEFAULT_MIME_TYPE = 'application/octet-stream';
+const EXTERNAL_LINK_MIME_TYPE = 'text/uri-list';
 const MAX_FILE_NAME_LENGTH = 255;
 const MAX_MIME_TYPE_LENGTH = 150;
+const MAX_EXTERNAL_URL_LENGTH = 1000;
 
 const COMMAND_PATTERN = /^\/([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?:\s+([\s\S]*))?$/;
 const LEADING_COUNT_PATTERN = /^(\d+)(?:\s+([\s\S]+))?$/;
+const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+const TRAILING_URL_PUNCTUATION_PATTERN = /[.,;!?)\]>"']+$/;
 
 const TASK_TYPE_LABELS: Readonly<Record<TaskType, string>> = {
   [TaskType.SHOOTING]: 'Съёмка',
@@ -84,6 +91,83 @@ interface ICollectedAddPayload {
   readonly messages: IAiSourceMessage[];
   readonly files: ITelegramStoredFileDescriptor[];
   readonly projectHint?: string;
+}
+
+/** Накопленный пакет последовательных личных сообщений (пересылки, медиаальбомы). */
+interface IPrivateMessageBatch {
+  readonly firstMessage: ITelegramMessage;
+  readonly messages: IAiSourceMessage[];
+  readonly files: ITelegramStoredFileDescriptor[];
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Возвращает человекочитаемое название внешней ссылки по домену. */
+function resolveExternalUrlName(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/^www\./, '');
+  if (host === 'drive.google.com') return 'Google Диск';
+  if (host === 'docs.google.com') return 'Google Документы';
+  if (host.startsWith('disk.yandex.')) return 'Яндекс Диск';
+  if (host === 'frame.io' || host.endsWith('.frame.io')) return 'Frame.io';
+  return hostname.slice(0, MAX_FILE_NAME_LENGTH);
+}
+
+/** Извлекает уникальные `http://` и `https://` ссылки из текста и подбирает понятные названия. */
+export function extractUrlsFromText(text: string): Array<{ url: string; name: string }> {
+  if (!text) return [];
+  const matches = text.match(URL_IN_TEXT_PATTERN);
+  if (!matches) return [];
+
+  const seen = new Set<string>();
+  const results: Array<{ url: string; name: string }> = [];
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(TRAILING_URL_PUNCTUATION_PATTERN, '');
+    if (!cleaned) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      continue;
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      continue;
+    }
+
+    const normalizedUrl = parsed.toString();
+    if (normalizedUrl.length > MAX_EXTERNAL_URL_LENGTH || seen.has(normalizedUrl)) {
+      continue;
+    }
+
+    seen.add(normalizedUrl);
+    results.push({
+      url: normalizedUrl,
+      name: resolveExternalUrlName(parsed.hostname),
+    });
+  }
+
+  return results;
+}
+
+/** Проверяет, является ли summary пустым или дословным дубликатом заголовка (включая `Sender: Title`). */
+function isRedundantSummary(
+  summary: string | null | undefined,
+  title: string,
+  sender: string | null | undefined,
+): boolean {
+  const normalizedSummary = (summary ?? '').trim().toLowerCase();
+  if (normalizedSummary.length === 0) return true;
+
+  const normalizedTitle = title.trim().toLowerCase();
+  if (normalizedSummary === normalizedTitle) return true;
+
+  const normalizedSender = (sender ?? '').trim().toLowerCase();
+  if (normalizedSender.length > 0 && normalizedSummary === `${normalizedSender}: ${normalizedTitle}`) {
+    return true;
+  }
+
+  return false;
 }
 
 /** Форматирует отображаемое имя пользователя Telegram. */
@@ -233,6 +317,8 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 @Injectable()
 export class TelegramService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = AppLogger.getInstance();
+  private readonly privateBatches = new Map<string, IPrivateMessageBatch>();
+  private privateBatchDebounceMs: number;
   private pollingAbortController: AbortController | null = null;
   private pollingTask: Promise<void> | null = null;
   private cachedBotUsername: string | null = null;
@@ -246,7 +332,16 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     private readonly attachmentsRepo: AttachmentsRepository,
     private readonly storage: StorageService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
-  ) {}
+  ) {
+    this.privateBatchDebounceMs = this.telegram.isConfigured()
+      ? DEFAULT_PRIVATE_BATCH_DEBOUNCE_MS
+      : 0;
+  }
+
+  /** Задаёт окно склейки последовательных сообщений в личном чате (мс; `0` отключает задержку). */
+  public setPrivateBatchDebounceMs(ms: number): void {
+    this.privateBatchDebounceMs = Math.max(0, ms);
+  }
 
   /** Возвращает статус привязки личного Telegram-аккаунта текущего пользователя. */
   public async getMyStatus(userId: string): Promise<TelegramUserStatusDto> {
@@ -418,7 +513,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
             'Команды бота «Хлопушка»:\n' +
             '• /start <код> — привязать личный аккаунт\n' +
             '• /link <код> — привязать групповой чат к студии (только руководитель)\n' +
-            '• /add (реплаем) — разобрать сообщение или файл в «Пачку»\n' +
+            '• /add (реплаем) — разобрать сообщение или файл в материалы\n' +
             '• /add N [проект] — разобрать последние N сообщений из буфера (1–20)\n' +
             '• Пересылка или сообщение в личку боту — мгновенный разбор',
         });
@@ -427,8 +522,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
 
     if (message.chat.type === 'private') {
-      if (rawText.length > 0 || attachments.length > 0) {
-        await this.handleAddCommand(message, rawText, attachments, true);
+      if ((rawText.length > 0 || attachments.length > 0) && message.from) {
+        if (this.privateBatchDebounceMs > 0) {
+          await this.enqueuePrivateBatchMessage(message, rawText, attachments);
+        } else {
+          await this.handleAddCommand(message, rawText, attachments, true);
+        }
       }
       return;
     }
@@ -587,6 +686,99 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /** Накапливает последовательные личные сообщения/пересылки в один пакет с debounce. */
+  private async enqueuePrivateBatchMessage(
+    message: ITelegramMessage,
+    rawText: string,
+    attachments: readonly ITelegramStoredFileDescriptor[],
+  ): Promise<void> {
+    if (!message.from) return;
+
+    const key = `${message.chat.id}:${message.from.id}`;
+    const sourceMessage: IAiSourceMessage = {
+      senderName: formatMessageAuthor(message),
+      text: rawText,
+      attachmentNames: attachments.map((file) => file.fileName),
+      sentAt: toDateFromUnix(message.date).toISOString(),
+    };
+
+    let batch = this.privateBatches.get(key);
+    if (!batch) {
+      batch = {
+        firstMessage: message,
+        messages: [],
+        files: [],
+        timer: null,
+      };
+      this.privateBatches.set(key, batch);
+    }
+
+    batch.messages.push(sourceMessage);
+    batch.files.push(...attachments);
+
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+
+    if (batch.messages.length >= MAX_PRIVATE_BATCH_MESSAGES) {
+      this.privateBatches.delete(key);
+      await this.flushPrivateBatch(batch);
+      return;
+    }
+
+    const scheduledBatch = batch;
+    const timer = setTimeout(() => {
+      const current = this.privateBatches.get(key);
+      if (!current || current !== scheduledBatch) return;
+      current.timer = null;
+      this.privateBatches.delete(key);
+      void this.flushPrivateBatch(current);
+    }, this.privateBatchDebounceMs);
+
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    scheduledBatch.timer = timer;
+  }
+
+  /** Сбрасывает накопленный пакет личных сообщений в единый ИИ-разбор и карточку черновика. */
+  private async flushPrivateBatch(batch: IPrivateMessageBatch): Promise<void> {
+    const message = batch.firstMessage;
+    if (!message.from) return;
+
+    try {
+      const chatId = BigInt(message.chat.id);
+      const user = await this.repo.findUserByTelegramId(BigInt(message.from.id));
+      if (!user) {
+        await this.telegram.sendMessage({
+          chatId,
+          replyToMessageId: message.message_id,
+          text:
+            '❌ Ваш Telegram не привязан к аккаунту «Хлопушки». ' +
+            'Получите код в разделе интеграций и отправьте /start <КОД>.',
+        });
+        return;
+      }
+
+      const studioContext = await this.resolveStudioContextForMessage(message, user);
+      if (!studioContext) return;
+
+      await this.createAndSendDraft(message, user, studioContext, {
+        messages: batch.messages,
+        files: batch.files,
+      });
+    } catch (error: unknown) {
+      this.logger.error(
+        `Ошибка обработки пакета личных сообщений Telegram (chat ${message.chat.id}): ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        LOG_CONTEXT,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
+  }
+
   /** Обрабатывает `/add` (в группе или личке) и прямые сообщения/пересылки в личку боту. */
   private async handleAddCommand(
     message: ITelegramMessage,
@@ -630,6 +822,17 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    await this.createAndSendDraft(message, user, studioContext, collected);
+  }
+
+  /** Выполняет ИИ-анализ собранного пакета сообщений, сохраняет черновик и отправляет карточку. */
+  private async createAndSendDraft(
+    message: ITelegramMessage,
+    user: IUserTelegramProfile,
+    studioContext: { studioId: string; role: StudioRole },
+    collected: ICollectedAddPayload,
+  ): Promise<void> {
+    const chatId = BigInt(message.chat.id);
     const projects = await this.repo.findStudioProjects(studioContext.studioId);
     const analysis = await this.ai.analyze({
       messages: collected.messages,
@@ -814,8 +1017,34 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  /** Обрабатывает нажатия inline-кнопок на карточке черновика (`tg:<action>:<draftId>[:<extra>]`). */
+  /**
+   * Обрабатывает нажатия inline-кнопок на карточке черновика (`tg:<action>:<draftId>[:<extra>]`).
+   * Гарантирует ответ на `callback_query` даже при непредвиденной ошибке, чтобы кнопки не зависали.
+   */
   private async handleCallbackQuery(callbackQuery: ITelegramCallbackQuery): Promise<void> {
+    try {
+      await this.processCallbackQuery(callbackQuery);
+    } catch (error: unknown) {
+      this.logger.error(
+        `Ошибка обработки callback_query ${callbackQuery.id}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        LOG_CONTEXT,
+        error instanceof Error ? error.stack : undefined,
+      );
+      try {
+        await this.telegram.answerCallbackQuery(
+          callbackQuery.id,
+          'Не удалось выполнить действие',
+        );
+      } catch {
+        // Игнорируем ошибку при повторном или просроченном ответе на callback_query.
+      }
+    }
+  }
+
+  /** Внутренний маршрутизатор `callback_query`. */
+  private async processCallbackQuery(callbackQuery: ITelegramCallbackQuery): Promise<void> {
     const data = callbackQuery.data?.trim() ?? '';
     const parts = data.split(':');
     const [prefix, action, draftId, extra] = parts;
@@ -864,7 +1093,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    if (action === 'proj') {
+    if (action === 'p' || action === 'proj') {
       await this.handleSelectProjectCallback(
         callbackQuery.id,
         draft,
@@ -983,7 +1212,9 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
 
     const projects = await this.repo.findStudioProjects(draft.studioId);
-    const selected = projects.find((project) => project.id === projectId);
+    const selected =
+      projects.find((project) => project.id === projectId) ??
+      projects.find((project) => project.id.startsWith(projectId));
     if (!selected) {
       await this.telegram.answerCallbackQuery(callbackQueryId, 'Проект не найден в этой студии');
       return;
@@ -1053,6 +1284,19 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    let callbackAnswered = false;
+    if (draft.files.length > 0) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, '⏳ Загружаем файлы…');
+      callbackAnswered = true;
+      if (messageId !== undefined) {
+        await this.telegram.editMessageText({
+          chatId,
+          messageId,
+          text: `⏳ Сохраняем материал и загружаем файлы (${draft.files.length})…`,
+        });
+      }
+    }
+
     const inboxItem = await this.inboxRepo.create({
       studioId: draft.studioId,
       projectId: project.id,
@@ -1074,6 +1318,33 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       inboxItem.id,
       caller.id,
     );
+
+    const extractedUrls = extractUrlsFromText(draft.rawText ?? '');
+    let attachedLinksCount = 0;
+    for (const link of extractedUrls) {
+      try {
+        await this.attachmentsRepo.create({
+          projectId: project.id,
+          inboxItemId: inboxItem.id,
+          taskId: null,
+          provider: StorageProvider.EXTERNAL_LINK,
+          providerFileId: randomUUID(),
+          name: link.name,
+          mimeType: EXTERNAL_LINK_MIME_TYPE,
+          sizeBytes: 0n,
+          webViewLink: link.url,
+          uploadedById: caller.id,
+        });
+        attachedLinksCount += 1;
+      } catch (error: unknown) {
+        this.logger.warn(
+          `Не удалось прикрепить внешнюю ссылку ${link.url} к материалу ${inboxItem.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          LOG_CONTEXT,
+        );
+      }
+    }
 
     if (action === 'task') {
       const description =
@@ -1119,6 +1390,9 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     if (uploadStats.failedCount > 0) {
       lines.push(`⚠️ Не удалось загрузить файлов: ${uploadStats.failedCount}`);
     }
+    if (attachedLinksCount > 0) {
+      lines.push(`🔗 Прикреплено ссылок: ${attachedLinksCount}`);
+    }
     if (action === 'notify') {
       lines.push(`🔔 Уведомлено участников: ${notifiedCount}`);
     }
@@ -1132,10 +1406,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    await this.telegram.answerCallbackQuery(
-      callbackQueryId,
-      action === 'task' ? 'Задача создана' : 'Сохранено в «Пачку»',
-    );
+    if (!callbackAnswered) {
+      await this.telegram.answerCallbackQuery(
+        callbackQueryId,
+        action === 'task' ? 'Задача создана' : 'Сохранено в материалы',
+      );
+    }
   }
 
   /**
@@ -1300,11 +1576,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     );
 
     let sentCount = 0;
+    const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
     const textLines = [
       `🔔 Новый материал в проекте «${projectTitle}»`,
       '',
       `📌 ${draft.title}`,
-      ...(draft.summary ? [`📝 ${draft.summary}`] : []),
+      ...(showSummary && draft.summary ? [`📝 ${draft.summary.trim()}`] : []),
       `👤 Добавил: ${caller.name}`,
       `🔗 ${materialsUrl}`,
     ];
@@ -1336,11 +1613,14 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     draft: ITelegramPendingDraftRecord,
     projectTitle: string | null,
   ): string {
+    const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
+    const extractedUrls = extractUrlsFromText(draft.rawText ?? '');
+
     const lines = [
-      '📦 Черновик для «Пачки»',
+      '📥 Новый материал',
       '',
       `📌 ${draft.title}`,
-      ...(draft.summary ? [`📝 ${draft.summary}`] : []),
+      ...(showSummary && draft.summary ? [`📝 ${draft.summary.trim()}`] : []),
       `📁 Проект: ${projectTitle ?? 'не выбран'}`,
       `🏷 Тип: ${TASK_TYPE_LABELS[draft.suggestedTaskType]}`,
     ];
@@ -1350,6 +1630,9 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
     if (draft.files.length > 0) {
       lines.push(`📎 Файлов: ${draft.files.length}`);
+    }
+    if (extractedUrls.length > 0) {
+      lines.push(`🔗 Ссылок: ${extractedUrls.length}`);
     }
 
     return lines.join('\n');
@@ -1416,7 +1699,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       .map((project) => [
         {
           text: `${project.id === draft.suggestedProjectId ? '✓ ' : '📁 '}${truncateLabel(project.title, 36)}`,
-          callback_data: `tg:proj:${draft.id}:${project.id}`,
+          callback_data: `tg:p:${draft.id}:${project.id.slice(0, 8)}`,
         },
       ]);
 
@@ -1515,8 +1798,16 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     this.dispose();
   }
 
-  /** Немедленно прерывает фоновый long-polling цикл и освобождает контроллер отмены. */
+  /** Немедленно прерывает фоновый long-polling цикл и очищает таймеры пакетов личных сообщений. */
   public dispose(): void {
+    for (const batch of this.privateBatches.values()) {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    }
+    this.privateBatches.clear();
+
     if (this.pollingAbortController) {
       this.pollingAbortController.abort();
       this.pollingAbortController = null;

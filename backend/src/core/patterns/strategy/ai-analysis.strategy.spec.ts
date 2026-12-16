@@ -162,6 +162,39 @@ describe('Стратегия ИИ-анализа сообщений (Strategy)',
       });
       expect(invalidDateResult.suggestedDeadline).toBeNull();
     });
+
+    it('в пакете с голой ссылкой Google Диска и текстовым сообщением выбирает не-URL заголовок, проект и тип задачи, не дублируя title в summary', async () => {
+      const driveUrl = 'https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp';
+
+      // Ссылка пришла первой, осмысленная подпись — вторым сообщением.
+      const urlFirst = await analyzer.analyze({
+        projects,
+        messages: [
+          { senderName: 'Павел', text: driveUrl },
+          { senderName: 'Павел', text: 'Звук Артленд!' },
+        ],
+      });
+      expect(urlFirst.title).toBe('Звук Артленд!');
+      expect(urlFirst.suggestedProjectId).toBe('proj-artland');
+      expect(urlFirst.suggestedTaskType).toBe(TaskType.SOUND);
+      expect(urlFirst.summary).toContain(driveUrl);
+      expect(urlFirst.summary).not.toContain('Павел: Звук Артленд!');
+
+      // Одно короткое сообщение без доп. контекста не засоряет summary повторением «Sender: Title».
+      const singleLine = await analyzer.analyze({
+        projects,
+        messages: [{ senderName: 'Павел', text: 'Звук Артленд!' }],
+      });
+      expect(singleLine.title).toBe('Звук Артленд!');
+      expect(singleLine.summary).toBe('');
+
+      // Если во всех сообщениях только голая ссылка — она используется как резервный заголовок.
+      const onlyUrl = await analyzer.analyze({
+        projects,
+        messages: [{ senderName: 'Павел', text: driveUrl }],
+      });
+      expect(onlyUrl.title).toBe(driveUrl);
+    });
   });
 
   describe('buildAiAnalysisPrompt', () => {

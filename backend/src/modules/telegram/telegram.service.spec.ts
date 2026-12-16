@@ -65,7 +65,7 @@ import {
   IUserTelegramProfile,
   TelegramRepository,
 } from './telegram.repository';
-import { TelegramService } from './telegram.service';
+import { extractUrlsFromText, TelegramService } from './telegram.service';
 
 const STUDIO_ID = '11111111-1111-4111-8111-111111111111';
 const STUDIO_NAME = 'Киностудия Рассвет';
@@ -716,6 +716,7 @@ describe('TelegramService', () => {
     attachmentsRepo = new FakeAttachmentsRepository();
     storage = new FakeStorageService();
     service = createService();
+    service.setPrivateBatchDebounceMs(0);
   });
 
   afterEach(() => {
@@ -1043,6 +1044,129 @@ describe('TelegramService', () => {
       expect(ai.calls[0]?.messages[0]?.senderName).toBe('Заказчик Иван');
       expect(repo.drafts.size).toBe(1);
       expect(telegram.sentMessages).toHaveLength(1);
+      expect(telegram.sentMessages[0]?.text).toContain('📥 Новый материал');
+      expect(telegram.sentMessages[0]?.text).not.toMatch(/пачк/i);
+    });
+
+    it('склеивает 2 последовательных пересланных сообщения в личке в один черновик и прикрепляет ссылку Google Диска как EXTERNAL_LINK', async () => {
+      const driveUrl = 'https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp';
+      ai.nextResult = {
+        title: 'Звук Артленд!',
+        summary: 'Павел: Звук Артленд!',
+        suggestedProjectId: PROJECT_1,
+        suggestedTaskType: TaskType.SOUND,
+        suggestedDeadline: null,
+      };
+      service.setPrivateBatchDebounceMs(30);
+
+      await service.handleUpdate({
+        update_id: 36,
+        message: {
+          message_id: 61,
+          date: 1797357630,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          forward_sender_name: 'Павел',
+          text: 'Звук Артленд!',
+        },
+      });
+      await service.handleUpdate({
+        update_id: 37,
+        message: {
+          message_id: 62,
+          date: 1797357631,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          forward_sender_name: 'Павел',
+          text: driveUrl,
+        },
+      });
+
+      // Пока окно debounce не истекло — ИИ не вызывался и черновик не создан.
+      expect(ai.calls).toHaveLength(0);
+      expect(repo.drafts.size).toBe(0);
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+
+      expect(ai.calls).toHaveLength(1);
+      expect(ai.calls[0]?.messages.map((m) => m.text)).toEqual(['Звук Артленд!', driveUrl]);
+      expect(repo.drafts.size).toBe(1);
+      expect(telegram.sentMessages).toHaveLength(1);
+
+      const cardText = telegram.sentMessages[0]?.text ?? '';
+      expect(cardText).toContain('📥 Новый материал');
+      expect(cardText).toContain('🔗 Ссылок: 1');
+      // Дублирующая строка «Павел: Звук Артленд!» не выводится как 📝 summary.
+      expect(cardText).not.toContain('📝');
+      expect(cardText).not.toMatch(/пачк/i);
+
+      const draft = [...repo.drafts.values()][0];
+      expect(draft).toBeDefined();
+
+      await service.handleUpdate({
+        update_id: 38,
+        callback_query: {
+          id: 'cb-save-batch',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 210, chat: { id: HEAD_TG_ID, type: 'private' } },
+          data: `tg:save:${draft?.id}`,
+        },
+      });
+
+      expect(inboxRepo.createdItems).toHaveLength(1);
+      expect(attachmentsRepo.created).toHaveLength(1);
+      expect(attachmentsRepo.created[0]).toMatchObject({
+        projectId: PROJECT_1,
+        inboxItemId: 'inbox-1',
+        provider: StorageProvider.EXTERNAL_LINK,
+        name: 'Google Диск',
+        mimeType: 'text/uri-list',
+        sizeBytes: 0n,
+        webViewLink: driveUrl,
+        uploadedById: HEAD_ID,
+      });
+      expect(telegram.callbackAnswers[0]).toEqual({
+        id: 'cb-save-batch',
+        text: 'Сохранено в материалы',
+      });
+      expect(telegram.editedMessages[0]?.text).not.toMatch(/пачк/i);
+    });
+
+    it('не использует слово «Пачка» в справке /help и ответах бота', async () => {
+      await service.handleUpdate({
+        update_id: 39,
+        message: {
+          message_id: 63,
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          chat: { id: HEAD_TG_ID, type: 'private' },
+          text: '/help',
+        },
+      });
+
+      expect(telegram.sentMessages).toHaveLength(1);
+      expect(telegram.sentMessages[0]?.text).not.toMatch(/пачк/i);
+      expect(telegram.sentMessages[0]?.text).toContain('в материалы');
+    });
+  });
+
+  describe('extractUrlsFromText', () => {
+    it('извлекает уникальные http/https ссылки, обрезает знаки препинания и именует известные сервисы', () => {
+      const text = [
+        'Папка: https://drive.google.com/drive/folders/abc123,',
+        'дубль: (https://drive.google.com/drive/folders/abc123).',
+        'Сценарий: https://docs.google.com/document/d/42!',
+        'Яндекс: https://disk.yandex.ru/d/xyz789;',
+        'Ревью: https://app.frame.io/presentations/999)',
+        'Референс: https://vimeo.com/123456',
+      ].join('\n');
+
+      expect(extractUrlsFromText(text)).toEqual([
+        { url: 'https://drive.google.com/drive/folders/abc123', name: 'Google Диск' },
+        { url: 'https://docs.google.com/document/d/42', name: 'Google Документы' },
+        { url: 'https://disk.yandex.ru/d/xyz789', name: 'Яндекс Диск' },
+        { url: 'https://app.frame.io/presentations/999', name: 'Frame.io' },
+        { url: 'https://vimeo.com/123456', name: 'vimeo.com' },
+      ]);
     });
   });
 
@@ -1113,14 +1237,22 @@ describe('TelegramService', () => {
       });
 
       expect(repo.drafts.has(draftId)).toBe(false);
-      expect(telegram.editedMessages[0]?.text).toContain('Сохранено в проект «Артленд тизер»');
-      expect(telegram.editedMessages[0]?.text).toContain(
+      // При наличии файлов сначала отправляется мгновенный прогресс-отклик и обновление карточки.
+      expect(telegram.callbackAnswers).toEqual([
+        {
+          id: 'cb-save-1',
+          text: '⏳ Загружаем файлы…',
+        },
+      ]);
+      expect(telegram.editedMessages).toHaveLength(2);
+      expect(telegram.editedMessages[0]?.text).toBe(
+        '⏳ Сохраняем материал и загружаем файлы (1)…',
+      );
+      expect(telegram.editedMessages[1]?.text).toContain('Сохранено в проект «Артленд тизер»');
+      expect(telegram.editedMessages[1]?.text).toContain(
         `http://localhost:3000/projects/${PROJECT_1}/materials`,
       );
-      expect(telegram.callbackAnswers[0]).toEqual({
-        id: 'cb-save-1',
-        text: 'Сохранено в «Пачку»',
-      });
+      expect(telegram.editedMessages[1]?.text).not.toMatch(/пачк/i);
     });
 
     it('tg:task позволяет HEAD сразу создать задачу, но блокирует MEMBER', async () => {
@@ -1189,8 +1321,13 @@ describe('TelegramService', () => {
       expect(telegram.editedMessages[0]?.text).toContain('Уведомлено участников: 1');
     });
 
-    it('tg:pick и tg:proj меняют целевой проект черновика и восстанавливают клавиатуру действий', async () => {
-      const draftId = await seedDraft({ files: [] });
+    it('tg:pick формирует callback_data <= 64 байт (tg:p:<draftId>:<short8>) и выбирает проект как по tg:p, так и по legacy tg:proj', async () => {
+      const uuidDraftId = '55555555-5555-4555-8555-555555555555';
+      const seededId = await seedDraft({ files: [] });
+      const seededRecord = repo.drafts.get(seededId);
+      expect(seededRecord).toBeDefined();
+      repo.drafts.delete(seededId);
+      repo.drafts.set(uuidDraftId, { ...seededRecord!, id: uuidDraftId });
 
       await service.handleUpdate({
         update_id: 44,
@@ -1198,7 +1335,7 @@ describe('TelegramService', () => {
           id: 'cb-pick-1',
           from: { id: HEAD_TG_ID, first_name: 'Аня' },
           message: { message_id: 204, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
-          data: `tg:pick:${draftId}`,
+          data: `tg:pick:${uuidDraftId}`,
         },
       });
 
@@ -1206,9 +1343,17 @@ describe('TelegramService', () => {
         telegram.editedMessages[0]?.replyMarkup?.inline_keyboard
           .flat()
           .map((btn) => btn.callback_data) ?? [];
-      expect(pickerButtons).toContain(`tg:proj:${draftId}:${PROJECT_1}`);
-      expect(pickerButtons).toContain(`tg:proj:${draftId}:${PROJECT_2}`);
-      expect(pickerButtons).toContain(`tg:back:${draftId}`);
+
+      // Каждая кнопка строго укладывается в лимит Telegram Bot API (64 байта).
+      for (const cbData of pickerButtons) {
+        expect(Buffer.byteLength(cbData, 'utf8')).toBeLessThanOrEqual(64);
+      }
+
+      const shortProject1 = PROJECT_1.slice(0, 8);
+      const shortProject2 = PROJECT_2.slice(0, 8);
+      expect(pickerButtons).toContain(`tg:p:${uuidDraftId}:${shortProject1}`);
+      expect(pickerButtons).toContain(`tg:p:${uuidDraftId}:${shortProject2}`);
+      expect(pickerButtons).toContain(`tg:back:${uuidDraftId}`);
 
       await service.handleUpdate({
         update_id: 45,
@@ -1216,15 +1361,51 @@ describe('TelegramService', () => {
           id: 'cb-proj-2',
           from: { id: HEAD_TG_ID, first_name: 'Аня' },
           message: { message_id: 204, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
-          data: `tg:proj:${draftId}:${PROJECT_2}`,
+          data: `tg:p:${uuidDraftId}:${shortProject2}`,
         },
       });
 
-      expect((await repo.findDraftById(draftId))?.suggestedProjectId).toBe(PROJECT_2);
+      expect((await repo.findDraftById(uuidDraftId))?.suggestedProjectId).toBe(PROJECT_2);
       expect(telegram.editedMessages[1]?.text).toContain('Реклама кофе');
       expect(
         telegram.editedMessages[1]?.replyMarkup?.inline_keyboard[0]?.[0]?.text,
       ).toContain('Реклама кофе');
+
+      // Обратная совместимость со старым форматом tg:proj:<draftId>:<fullProjectId>.
+      await service.handleUpdate({
+        update_id: 46,
+        callback_query: {
+          id: 'cb-proj-legacy',
+          from: { id: HEAD_TG_ID, first_name: 'Аня' },
+          message: { message_id: 204, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+          data: `tg:proj:${uuidDraftId}:${PROJECT_1}`,
+        },
+      });
+
+      expect((await repo.findDraftById(uuidDraftId))?.suggestedProjectId).toBe(PROJECT_1);
+    });
+
+    it('handleCallbackQuery всегда отвечает на callback_query даже при непредвиденной ошибке', async () => {
+      jest.spyOn(repo, 'findDraftById').mockRejectedValueOnce(new Error('DB connection lost'));
+
+      await expect(
+        service.handleUpdate({
+          update_id: 47,
+          callback_query: {
+            id: 'cb-error-1',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 206, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: 'tg:pick:55555555-5555-4555-8555-555555555555',
+          },
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(telegram.callbackAnswers).toEqual([
+        {
+          id: 'cb-error-1',
+          text: 'Не удалось выполнить действие',
+        },
+      ]);
     });
 
     it('tg:cancel удаляет черновик и обновляет сообщение', async () => {
