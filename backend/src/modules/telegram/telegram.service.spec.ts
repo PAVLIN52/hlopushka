@@ -679,6 +679,8 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       pollingEnabled: false,
     },
     gemini: null,
+    geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+    geminiAllowServerFallback: false,
     smtp: null,
     isProduction: false,
     ...overrides,
