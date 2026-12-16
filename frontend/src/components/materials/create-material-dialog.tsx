@@ -243,7 +243,7 @@ function CreateMaterialFormContent({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>Новый материал в «Пачку»</DialogTitle>
+        <DialogTitle>Новый материал</DialogTitle>
         <DialogDescription>
           Сохраните правки клиента, референс, ссылку, файлы или целую папку — позже материал можно
           перевести в задачу на доске в один клик.

@@ -34,6 +34,8 @@ function createConfig(publicApiUrl = 'https://app.hlopushka.ru/api'): AppConfig 
     storageMaxUploadBytes: 50 * 1024 * 1024,
     storageMaxResumableUploadBytes: 10240 * 1024 * 1024,
     googleDrive: null,
+    telegram: null,
+    gemini: null,
     isProduction: false,
   };
 }

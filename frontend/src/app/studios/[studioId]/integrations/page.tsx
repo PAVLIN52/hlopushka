@@ -31,6 +31,8 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 
+import { TelegramStudioCard } from '@/components/integrations/telegram-studio-card';
+import { TelegramUserCard } from '@/components/integrations/telegram-user-card';
 import {
   useConnectGoogleDrive,
   useDisconnectStudioStorage,
@@ -159,8 +161,8 @@ export default function StudioIntegrationsPage() {
           </div>
           <p className="text-sm text-muted-foreground">
             {isHead
-              ? 'Настройка облачного хранилища и внешних интеграций студии'
-              : 'Статус облачного хранилища и интеграций студии'}
+              ? 'Настройка Google Диска, Telegram-бота и ИИ-анализа Gemini для студии'
+              : 'Статус Google Диска, привязка личного Telegram и ИИ-анализа Gemini'}
           </p>
         </div>
       </div>
@@ -201,121 +203,126 @@ export default function StudioIntegrationsPage() {
         <GoogleOAuthAlert />
       </Suspense>
 
-      {storageQuery.isPending ? (
-        <div className="h-56 animate-pulse rounded-xl bg-muted" />
-      ) : storageQuery.error ? (
-        <Alert variant="destructive">
-          <AlertTitle>Не удалось загрузить статус хранилища</AlertTitle>
-          <AlertDescription>
-            {storageQuery.error instanceof ApiRequestError
-              ? storageQuery.error.message
-              : 'Проверьте соединение с сервером и попробуйте ещё раз.'}
-          </AlertDescription>
-        </Alert>
-      ) : status ? (
-        <Card className="max-w-2xl">
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              {isGoogleConnected ? (
-                <Cloud className="size-5 text-primary" />
-              ) : (
-                <HardDrive className="size-5 text-muted-foreground" />
-              )}
-              <CardTitle>Google Диск</CardTitle>
-            </div>
-            <CardDescription>
-              Хранение рабочих файлов проектов, материалов «Пачки» и вложений задач в облаке студии.
-            </CardDescription>
-            <CardAction>
-              {isGoogleConnected ? (
-                <Badge variant="default">Подключён</Badge>
-              ) : (
-                <Badge variant="secondary">Локальный режим</Badge>
-              )}
-            </CardAction>
-          </CardHeader>
-
-          <CardContent className="space-y-4">
-            {isGoogleConnected ? (
-              <div className="space-y-1.5 rounded-lg border bg-muted/30 p-3 text-sm">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Аккаунт Google</span>
-                  <span className="font-medium">{status.accountEmail ?? 'Не указан'}</span>
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Корневая папка</span>
-                  <span className="font-medium">{status.rootFolderName ?? 'Хлопушка'}</span>
-                </div>
-                {status.connectedAt && (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-muted-foreground">Подключено</span>
-                    <span>{formatConnectedAt(status.connectedAt)}</span>
-                  </div>
+      <div className="max-w-5xl space-y-6">
+        {storageQuery.isPending ? (
+          <div className="h-56 animate-pulse rounded-xl bg-muted" />
+        ) : storageQuery.error ? (
+          <Alert variant="destructive">
+            <AlertTitle>Не удалось загрузить статус хранилища</AlertTitle>
+            <AlertDescription>
+              {storageQuery.error instanceof ApiRequestError
+                ? storageQuery.error.message
+                : 'Проверьте соединение с сервером и попробуйте ещё раз.'}
+            </AlertDescription>
+          </Alert>
+        ) : status ? (
+          <Card>
+            <CardHeader>
+              <div className="flex items-center gap-2">
+                {isGoogleConnected ? (
+                  <Cloud className="size-5 text-primary" />
+                ) : (
+                  <HardDrive className="size-5 text-muted-foreground" />
                 )}
+                <CardTitle>Google Диск</CardTitle>
               </div>
-            ) : (
-              <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm">
-                <p className="font-medium">Локальный режим</p>
-                <p className="text-muted-foreground">
-                  Google Диск не подключён — загружаемые файлы сохраняются локально во временное
-                  хранилище для разработки ({StorageProvider.LOCAL_DEV}).
-                </p>
-              </div>
-            )}
+              <CardDescription>
+                Хранение рабочих файлов проектов, материалов и вложений задач в облаке студии.
+              </CardDescription>
+              <CardAction>
+                {isGoogleConnected ? (
+                  <Badge variant="default">Подключён</Badge>
+                ) : (
+                  <Badge variant="secondary">Локальный режим</Badge>
+                )}
+              </CardAction>
+            </CardHeader>
 
-            <div className="space-y-1.5 rounded-lg border p-3 text-sm">
-              <div className="flex items-center gap-1.5 font-medium">
-                <FolderTree className="size-4 text-muted-foreground" />
-                <span>Структура папок на Диске</span>
-              </div>
-              <p className="text-muted-foreground">
-                Хлопушка автоматически раскладывает загруженные файлы по проектам и разделам:
-              </p>
-              <code className="block overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs">
-                Хлопушка / &lt;Студия&gt; / &lt;Проект&gt; / &lt;Материалы|Задачи&gt;/
-              </code>
-            </div>
-
-            {canManage && !status.connected && !status.oauthConfigured && (
-              <Alert>
-                <AlertCircle className="size-4" />
-                <AlertTitle>Google OAuth2 не настроен на сервере</AlertTitle>
-                <AlertDescription>
-                  Чтобы подключить Google Диск, задайте переменные{' '}
-                  <code className="font-mono text-xs">GOOGLE_CLIENT_ID</code> и{' '}
-                  <code className="font-mono text-xs">GOOGLE_CLIENT_SECRET</code> в{' '}
-                  <code className="font-mono text-xs">.env</code> и перезапустите сервер.
-                </AlertDescription>
-              </Alert>
-            )}
-          </CardContent>
-
-          {canManage && (
-            <CardFooter className="flex flex-wrap items-center justify-between gap-3">
-              {status.connected ? (
-                <Button
-                  type="button"
-                  variant="destructive"
-                  disabled={disconnectStorage.isPending}
-                  onClick={() => disconnectStorage.mutate()}
-                >
-                  <Unplug className="size-4" />
-                  {disconnectStorage.isPending ? 'Отключаем…' : 'Отключить Google Диск'}
-                </Button>
+            <CardContent className="space-y-4">
+              {isGoogleConnected ? (
+                <div className="space-y-1.5 rounded-lg border bg-muted/30 p-3 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Аккаунт Google</span>
+                    <span className="font-medium">{status.accountEmail ?? 'Не указан'}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Корневая папка</span>
+                    <span className="font-medium">{status.rootFolderName ?? 'Хлопушка'}</span>
+                  </div>
+                  {status.connectedAt && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-muted-foreground">Подключено</span>
+                      <span>{formatConnectedAt(status.connectedAt)}</span>
+                    </div>
+                  )}
+                </div>
               ) : (
-                <Button
-                  type="button"
-                  disabled={!status.oauthConfigured || connectGoogleDrive.isPending}
-                  onClick={() => connectGoogleDrive.mutate()}
-                >
-                  <Cloud className="size-4" />
-                  {connectGoogleDrive.isPending ? 'Переходим в Google…' : 'Подключить Google Диск'}
-                </Button>
+                <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm">
+                  <p className="font-medium">Локальный режим</p>
+                  <p className="text-muted-foreground">
+                    Google Диск не подключён — загружаемые файлы сохраняются локально во временное
+                    хранилище для разработки ({StorageProvider.LOCAL_DEV}).
+                  </p>
+                </div>
               )}
-            </CardFooter>
-          )}
-        </Card>
-      ) : null}
+
+              <div className="space-y-1.5 rounded-lg border p-3 text-sm">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <FolderTree className="size-4 text-muted-foreground" />
+                  <span>Структура папок на Диске</span>
+                </div>
+                <p className="text-muted-foreground">
+                  Хлопушка автоматически раскладывает загруженные файлы по проектам и разделам:
+                </p>
+                <code className="block overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs">
+                  Хлопушка / &lt;Студия&gt; / &lt;Проект&gt; / &lt;Материалы|Задачи&gt;/
+                </code>
+              </div>
+
+              {canManage && !status.connected && !status.oauthConfigured && (
+                <Alert>
+                  <AlertCircle className="size-4" />
+                  <AlertTitle>Google OAuth2 не настроен на сервере</AlertTitle>
+                  <AlertDescription>
+                    Чтобы подключить Google Диск, задайте переменные{' '}
+                    <code className="font-mono text-xs">GOOGLE_CLIENT_ID</code> и{' '}
+                    <code className="font-mono text-xs">GOOGLE_CLIENT_SECRET</code> в{' '}
+                    <code className="font-mono text-xs">.env</code> и перезапустите сервер.
+                  </AlertDescription>
+                </Alert>
+              )}
+            </CardContent>
+
+            {canManage && (
+              <CardFooter className="flex flex-wrap items-center justify-between gap-3">
+                {status.connected ? (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    disabled={disconnectStorage.isPending}
+                    onClick={() => disconnectStorage.mutate()}
+                  >
+                    <Unplug className="size-4" />
+                    {disconnectStorage.isPending ? 'Отключаем…' : 'Отключить Google Диск'}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    disabled={!status.oauthConfigured || connectGoogleDrive.isPending}
+                    onClick={() => connectGoogleDrive.mutate()}
+                  >
+                    <Cloud className="size-4" />
+                    {connectGoogleDrive.isPending ? 'Переходим в Google…' : 'Подключить Google Диск'}
+                  </Button>
+                )}
+              </CardFooter>
+            )}
+          </Card>
+        ) : null}
+
+        <TelegramUserCard />
+        <TelegramStudioCard studioId={studio.id} canManage={canManage} />
+      </div>
     </div>
   );
 }

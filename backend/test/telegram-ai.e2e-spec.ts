@@ -1,0 +1,290 @@
+import { INestApplication } from '@nestjs/common';
+import request from 'supertest';
+
+import {
+  BoardDto,
+  InboxItemDto,
+  InboxSource,
+  Stage,
+  StudioRole,
+  StudioTelegramStatusDto,
+  TelegramLinkCodeDto,
+  TelegramUserStatusDto,
+} from '@hlopushka/shared';
+
+import { APP_CONFIG, AppConfig } from '../src/config/app.config';
+import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
+import {
+  NoopTelegramClient,
+  TELEGRAM_CLIENT,
+} from '../src/infrastructure/telegram';
+
+import {
+  addToStudio,
+  connect,
+  createProject,
+  createStudio,
+  createTestApp,
+  resetDatabase,
+  signUp,
+  TestUser,
+} from './helpers/test-app';
+
+describe('Telegram-бот (/add) и ИИ-разбор материалов (004)', () => {
+  let app: INestApplication;
+  let head: TestUser;
+  let member: TestUser;
+  let outsider: TestUser;
+  let studioId: string;
+  let projectId: string;
+  let webhookSecret: string;
+  let noopClient: NoopTelegramClient | null;
+
+  beforeAll(async () => {
+    app = await createTestApp();
+    const config = app.get<AppConfig>(APP_CONFIG);
+    webhookSecret = config.telegram?.webhookSecret ?? config.encryptionKey;
+    const client = app.get<unknown>(TELEGRAM_CLIENT);
+    noopClient = client instanceof NoopTelegramClient ? client : null;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  beforeEach(async () => {
+    await resetDatabase(app);
+    noopClient?.clear();
+
+    head = await signUp(app, 'Аня');
+    member = await signUp(app, 'Боря');
+    outsider = await signUp(app, 'Чужой');
+
+    studioId = await createStudio(head, 'Кадр');
+    await addToStudio(head, studioId, member, StudioRole.MEMBER);
+
+    projectId = await createProject(head, studioId, { title: 'Артленд' });
+    await connect(head, projectId, member);
+  });
+
+  it('отклоняет webhook без корректного X-Telegram-Bot-Api-Secret-Token с кодом 403', async () => {
+    const missingRes = await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .send({ update_id: 1 })
+      .expect(403);
+    expect(missingRes.body.code).toBe('TELEGRAM_WEBHOOK_FORBIDDEN');
+
+    const wrongRes = await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', 'wrong-secret')
+      .send({ update_id: 2 })
+      .expect(403);
+    expect(wrongRes.body.code).toBe('TELEGRAM_WEBHOOK_FORBIDDEN');
+  });
+
+  it('выполняет полный цикл: привязка аккаунта (/start), группы (/link), буфер, /add 2, сохранение и перевод в задачу', async () => {
+    // 1. Статусы до привязки + проверка прав (MEMBER не может генерить код группы).
+    const initialMe = (await head.agent.get('/api/telegram/me').expect(200))
+      .body as TelegramUserStatusDto;
+    expect(initialMe.linked).toBe(false);
+    expect(initialMe.notificationsEnabled).toBe(true);
+
+    const initialStudio = (await head.agent.get(`/api/studios/${studioId}/telegram`).expect(200))
+      .body as StudioTelegramStatusDto;
+    expect(initialStudio.chats).toHaveLength(0);
+    expect(['gemini', 'heuristic']).toContain(initialStudio.aiProvider);
+
+    await member.agent.post(`/api/studios/${studioId}/telegram/link-code`).expect(403);
+    await outsider.agent.get(`/api/studios/${studioId}/telegram`).expect(403);
+
+    // 2. Аня (HEAD) и Боря (MEMBER) привязывают свои Telegram-аккаунты по /start <code>.
+    const headCode = (await head.agent.post('/api/telegram/me/link-code').expect(201))
+      .body as TelegramLinkCodeDto;
+    expect(headCode.command).toBe(`/start ${headCode.code}`);
+
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 100,
+        message: {
+          message_id: 10,
+          from: { id: 5001, first_name: 'Аня', username: 'anya_prod' },
+          chat: { id: 5001, type: 'private' },
+          text: `/start ${headCode.code}`,
+        },
+      })
+      .expect(200);
+
+    const linkedMe = (await head.agent.get('/api/telegram/me').expect(200))
+      .body as TelegramUserStatusDto;
+    expect(linkedMe.linked).toBe(true);
+    expect(linkedMe.telegramUsername).toBe('anya_prod');
+
+    // Переключение уведомлений работает.
+    const updatedNotif = (
+      await head.agent
+        .patch('/api/telegram/me/notifications')
+        .send({ enabled: false })
+        .expect(200)
+    ).body as TelegramUserStatusDto;
+    expect(updatedNotif.notificationsEnabled).toBe(false);
+
+    const memberCode = (await member.agent.post('/api/telegram/me/link-code').expect(201))
+      .body as TelegramLinkCodeDto;
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 101,
+        message: {
+          message_id: 11,
+          from: { id: 5002, first_name: 'Боря', username: 'borya_edit' },
+          chat: { id: 5002, type: 'private' },
+          text: `/start ${memberCode.code}`,
+        },
+      })
+      .expect(200);
+
+    // 3. Аня привязывает групповой чат к студии командой /link <code>.
+    const groupCode = (
+      await head.agent.post(`/api/studios/${studioId}/telegram/link-code`).expect(201)
+    ).body as TelegramLinkCodeDto;
+    expect(groupCode.command).toBe(`/link ${groupCode.code}`);
+
+    const groupChatId = -100777888;
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 102,
+        message: {
+          message_id: 20,
+          from: { id: 5001, first_name: 'Аня', username: 'anya_prod' },
+          chat: { id: groupChatId, type: 'supergroup', title: 'Dreamovie Чат' },
+          text: `/link ${groupCode.code}`,
+        },
+      })
+      .expect(200);
+
+    const studioAfterLink = (
+      await head.agent.get(`/api/studios/${studioId}/telegram`).expect(200)
+    ).body as StudioTelegramStatusDto;
+    expect(studioAfterLink.chats).toHaveLength(1);
+    expect(studioAfterLink.chats[0]?.title).toBe('Dreamovie Чат');
+
+    // 4. Обычные сообщения в группе попадают в буфер (включая вложение).
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 103,
+        message: {
+          message_id: 21,
+          from: { id: 9001, first_name: 'Клиент' },
+          chat: { id: groupChatId, type: 'supergroup', title: 'Dreamovie Чат' },
+          text: 'По проекту Артленд нужно подтянуть цветокор в финале до 2026-12-25',
+        },
+      })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 104,
+        message: {
+          message_id: 22,
+          from: { id: 9001, first_name: 'Клиент' },
+          chat: { id: groupChatId, type: 'supergroup', title: 'Dreamovie Чат' },
+          caption: 'Приложил LUT-референс',
+          document: {
+            file_id: 'tg-doc-lut-1',
+            file_name: 'artland-lut.cube',
+            mime_type: 'application/octet-stream',
+            file_size: 4096,
+          },
+        },
+      })
+      .expect(200);
+
+    // 5. Аня вызывает /add 2 в группе -> создаётся черновик в БД.
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 105,
+        message: {
+          message_id: 23,
+          from: { id: 5001, first_name: 'Аня' },
+          chat: { id: groupChatId, type: 'supergroup', title: 'Dreamovie Чат' },
+          text: '/add 2',
+        },
+      })
+      .expect(200);
+
+    const prisma = app.get(PrismaService);
+    const drafts = await prisma.telegramPendingDraft.findMany({ where: { studioId } });
+    expect(drafts).toHaveLength(1);
+    const draft = drafts[0]!;
+    expect(draft.suggestedProjectId).toBe(projectId);
+
+    // 6. Аня жмёт inline-кнопку «Сразу в задачу» (tg:task:<draftId>).
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 106,
+        callback_query: {
+          id: 'cb-task-1',
+          from: { id: 5001, first_name: 'Аня' },
+          message: {
+            message_id: 99,
+            chat: { id: groupChatId, type: 'supergroup', title: 'Dreamovie Чат' },
+          },
+          data: `tg:task:${draft.id}`,
+        },
+      })
+      .expect(200);
+
+    // Материал появился в «Пачке» с source=TELEGRAM, а файл прикрепился и перенёсся на задачу на доске.
+    const inboxItems = (
+      await head.agent.get(`/api/projects/${projectId}/inbox`).expect(200)
+    ).body as InboxItemDto[];
+    expect(inboxItems).toHaveLength(1);
+    expect(inboxItems[0]?.source).toBe(InboxSource.TELEGRAM);
+    expect(inboxItems[0]?.taskId).toBeTruthy();
+
+    const board = (await head.agent.get(`/api/projects/${projectId}/board`).expect(200))
+      .body as BoardDto;
+    const todoTasks = board.columns.find((col) => col.stage === Stage.TODO)?.tasks ?? [];
+    expect(todoTasks).toHaveLength(1);
+
+    const taskAttachments = (
+      await head.agent
+        .get(`/api/projects/${projectId}/attachments`)
+        .query({ taskId: inboxItems[0]!.taskId })
+        .expect(200)
+    ).body as Array<{ name: string }>;
+    expect(taskAttachments.some((item) => item.name === 'artland-lut.cube')).toBe(true);
+
+    // 7. Отвязка чата и личного аккаунта.
+    const chatLinkId = studioAfterLink.chats[0]!.id;
+    await member.agent
+      .delete(`/api/studios/${studioId}/telegram/chats/${chatLinkId}`)
+      .expect(403);
+    await head.agent
+      .delete(`/api/studios/${studioId}/telegram/chats/${chatLinkId}`)
+      .expect(204);
+
+    const studioAfterUnlink = (
+      await head.agent.get(`/api/studios/${studioId}/telegram`).expect(200)
+    ).body as StudioTelegramStatusDto;
+    expect(studioAfterUnlink.chats).toHaveLength(0);
+
+    await head.agent.delete('/api/telegram/me').expect(204);
+    const unlinkedMe = (await head.agent.get('/api/telegram/me').expect(200))
+      .body as TelegramUserStatusDto;
+    expect(unlinkedMe.linked).toBe(false);
+  });
+});
