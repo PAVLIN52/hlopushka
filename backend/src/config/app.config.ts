@@ -47,6 +47,10 @@ export interface AppConfig {
   googleDrive: IGoogleDriveConfig | null;
   telegram: ITelegramConfig | null;
   gemini: IGeminiConfig | null;
+  /** Базовый URL Gemini API (используется и для BYOK-ключей студий, например через прокси из РБ). */
+  geminiBaseUrl: string;
+  /** Разрешить ли студиям без собственного ключа использовать серверный `GEMINI_API_KEY`. */
+  geminiAllowServerFallback: boolean;
   smtp: ISmtpConfig | null;
   isProduction: boolean;
 }
@@ -227,6 +231,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     googleDrive: parseGoogleDriveConfig(env, publicApiUrl),
     telegram: parseTelegramConfig(env, encryptionKey),
     gemini: parseGeminiConfig(env),
+    geminiBaseUrl: (env.GEMINI_BASE_URL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, ''),
+    geminiAllowServerFallback: env.GEMINI_ALLOW_SERVER_FALLBACK === 'true',
     smtp: parseSmtpConfig(env),
     isProduction: env.NODE_ENV === 'production',
   };

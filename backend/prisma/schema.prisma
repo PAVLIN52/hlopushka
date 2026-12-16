@@ -98,6 +98,7 @@ model User {
   createdEvents       ProjectEvent[]            @relation("EventCreator")
   eventParticipations ProjectEventParticipant[]
   storageConnections  StudioStorageConnection[] @relation("StorageConnector")
+  aiConnections       StudioAiConnection[]      @relation("AiConnector")
   createdInboxItems   InboxItem[]               @relation("InboxCreator")
   uploadedAttachments Attachment[]              @relation("AttachmentUploader")
   telegramLinkCodes   TelegramLinkCode[]
@@ -128,6 +129,7 @@ model Studio {
   members           StudioMember[]
   projects          Project[]
   storageConnection StudioStorageConnection?
+  aiConnection      StudioAiConnection?
   inboxItems        InboxItem[]
   telegramLinkCodes TelegramLinkCode[]
   telegramChats     TelegramChatLink[]
@@ -390,4 +392,22 @@ model TelegramPendingDraft {
 
   @@index([studioId, createdAt])
   @@index([expiresAt])
+}
+
+/// Подключение собственного Gemini API-ключа студии (BYOK); ключ зашифрован AES-256-GCM.
+model StudioAiConnection {
+  id              String   @id @default(uuid()) @db.Uuid
+  studioId        String   @unique @db.Uuid
+  provider        String   @default("gemini") @db.VarChar(32)
+  /// Зашифрованный AES-256-GCM API-ключ студии; никогда не отдаётся на фронтенд.
+  encryptedApiKey String
+  /// Последние 4 символа ключа в формате `...a1b2` для отображения в UI.
+  keyHint         String   @db.VarChar(16)
+  model           String   @default("gemini-3.5-flash-lite") @db.VarChar(64)
+  connectedById   String   @db.Uuid
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  studio      Studio @relation(fields: [studioId], references: [id], onDelete: Cascade)
+  connectedBy User   @relation("AiConnector", fields: [connectedById], references: [id], onDelete: Restrict)
 }

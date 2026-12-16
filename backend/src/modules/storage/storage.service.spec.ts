@@ -54,6 +54,8 @@ function createConfig(withGoogleDrive = true): AppConfig {
     smtp: null,
     telegram: null,
     gemini: null,
+    geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+    geminiAllowServerFallback: false,
     isProduction: false,
   };
 }

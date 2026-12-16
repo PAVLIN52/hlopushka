@@ -56,6 +56,8 @@ function buildTestConfig(): AppConfig {
     googleDrive: null,
     telegram: null,
     gemini: null,
+    geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+    geminiAllowServerFallback: false,
     smtp: null,
     isProduction: false,
   };

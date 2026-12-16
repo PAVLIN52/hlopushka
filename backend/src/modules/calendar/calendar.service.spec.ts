@@ -36,6 +36,8 @@ function createConfig(publicApiUrl = 'https://app.hlopushka.ru/api'): AppConfig 
     googleDrive: null,
     telegram: null,
     gemini: null,
+    geminiBaseUrl: 'https://generativelanguage.googleapis.com',
+    geminiAllowServerFallback: false,
     isProduction: false,
   };
 }
