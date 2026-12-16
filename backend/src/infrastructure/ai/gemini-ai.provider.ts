@@ -13,7 +13,7 @@ import {
 import { IGeminiConfig } from '@/config/app.config';
 
 const LOG_CONTEXT = 'GeminiAiProvider';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RETRY_ATTEMPTS = 1;
 const RETRY_DELAY_MS = 200;

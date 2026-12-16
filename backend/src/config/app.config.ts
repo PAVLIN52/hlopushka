@@ -58,7 +58,7 @@ const DEFAULT_SMTP_FROM = 'Хлопушка <noreply@hlopushka.local>';
 const DEFAULT_STORAGE_MAX_UPLOAD_MB = 50;
 const DEFAULT_STORAGE_MAX_RESUMABLE_UPLOAD_MB = 10240;
 const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 const BYTES_PER_MIB = 1024 * 1024;
 
