@@ -13,6 +13,7 @@ import { AuthModule } from '@/modules/auth/auth.module';
 import { BoardsModule } from '@/modules/boards/boards.module';
 import { CalendarModule } from '@/modules/calendar/calendar.module';
 import { EventsModule } from '@/modules/events/events.module';
+import { HealthModule } from '@/modules/health/health.module';
 import { InboxModule } from '@/modules/inbox/inbox.module';
 import { ProjectsModule } from '@/modules/projects/projects.module';
 import { StorageModule } from '@/modules/storage/storage.module';
@@ -26,6 +27,7 @@ import { UsersModule } from '@/modules/users/users.module';
   imports: [
     ConfigModule,
     PrismaModule,
+    HealthModule,
     MailModule,
     StorageInfraModule,
     AiInfraModule,

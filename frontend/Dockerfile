@@ -12,7 +12,7 @@ RUN npm ci --workspace=shared --workspace=frontend
 COPY shared shared
 COPY frontend frontend
 ENV NEXT_STANDALONE=1
-RUN npm run build -w shared && npm run build -w frontend
+RUN mkdir -p frontend/public && npm run build -w shared && npm run build -w frontend
 
 FROM node:24-bookworm-slim AS runtime
 WORKDIR /app
