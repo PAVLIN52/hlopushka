@@ -2,10 +2,12 @@ import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 
 import {
+  ALLOWED_GEMINI_MODELS,
   BoardDto,
   InboxItemDto,
   InboxSource,
   Stage,
+  StudioAiStatusDto,
   StudioRole,
   StudioTelegramStatusDto,
   TelegramLinkCodeDto,
@@ -286,5 +288,122 @@ describe('Telegram-бот (/add) и ИИ-разбор материалов (004)
     const unlinkedMe = (await head.agent.get('/api/telegram/me').expect(200))
       .body as TelegramUserStatusDto;
     expect(unlinkedMe.linked).toBe(false);
+  });
+
+  describe('BYOK Gemini API-ключ студии (/api/studios/:studioId/ai)', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('возвращает heuristic по умолчанию, проверяет права (HEAD/MEMBER/outsider), шифрует ключ в БД и удаляет идемпотентно', async () => {
+      // 1. По умолчанию без ключа и серверного fallback — heuristic; чужак получает 403.
+      await outsider.agent.get(`/api/studios/${studioId}/ai`).expect(403);
+      await head.agent.get('/api/studios/not-a-uuid/ai').expect(404);
+
+      const memberStatus = (
+        await member.agent.get(`/api/studios/${studioId}/ai`).expect(200)
+      ).body as StudioAiStatusDto;
+      expect(memberStatus).toEqual({
+        connected: false,
+        mode: 'heuristic',
+        model: 'local-heuristic',
+        keyHint: null,
+        connectedAt: null,
+        availableModels: [...ALLOWED_GEMINI_MODELS],
+      });
+
+      // 2. MEMBER не может сохранять или удалять ключ.
+      await member.agent
+        .put(`/api/studios/${studioId}/ai`)
+        .send({ apiKey: 'AIzaSyMemberForbiddenKey1234' })
+        .expect(403);
+      await member.agent.delete(`/api/studios/${studioId}/ai`).expect(403);
+
+      // 3. Недопустимая модель из-за строгого allowlist отклоняется с 400.
+      await head.agent
+        .put(`/api/studios/${studioId}/ai`)
+        .send({ apiKey: 'AIzaSyBadModelTestKey1234', model: '../evil-model' })
+        .expect(400);
+
+      // 4. Невалидный ключ (Gemini отвечает 403) -> 400 AI_KEY_INVALID без утечки ключа.
+      const invalidKey = 'AIzaSyRejectedGeminiKey0000';
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+      } as Response);
+
+      const invalidRes = await head.agent
+        .put(`/api/studios/${studioId}/ai`)
+        .send({ apiKey: invalidKey, model: 'gemini-3-flash-preview' })
+        .expect(400);
+      expect(invalidRes.body.code).toBe('AI_KEY_INVALID');
+      expect(JSON.stringify(invalidRes.body)).not.toContain(invalidKey);
+
+      const prisma = app.get(PrismaService);
+      expect(await prisma.studioAiConnection.findUnique({ where: { studioId } })).toBeNull();
+
+      // 5. Валидный ключ (Gemini отвечает 200) -> сохраняется зашифрованным, отдаётся маска ...9876.
+      const validKey = 'AIzaSyStudioValidSecret9876';
+      fetchSpy.mockClear();
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+      } as Response);
+
+      const savedRes = await head.agent
+        .put(`/api/studios/${studioId}/ai`)
+        .send({ apiKey: validKey, model: 'gemini-3-flash-preview' })
+        .expect(200);
+      const savedStatus = savedRes.body as StudioAiStatusDto;
+
+      expect(savedStatus).toMatchObject({
+        connected: true,
+        mode: 'studio_key',
+        model: 'gemini-3-flash-preview',
+        keyHint: '...9876',
+        availableModels: [...ALLOWED_GEMINI_MODELS],
+      });
+      expect(savedStatus.connectedAt).toBeTruthy();
+      expect(JSON.stringify(savedRes.body)).not.toContain(validKey);
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0]!;
+      expect(String(calledUrl)).toContain('/v1beta/models/gemini-3-flash-preview');
+      expect(String(calledUrl)).not.toContain(validKey);
+      expect(calledInit?.headers).toEqual({ 'x-goog-api-key': validKey });
+
+      const dbRow = await prisma.studioAiConnection.findUnique({ where: { studioId } });
+      expect(dbRow).not.toBeNull();
+      expect(dbRow?.encryptedApiKey).toMatch(/^v1:/);
+      expect(dbRow?.encryptedApiKey).not.toBe(validKey);
+      expect(dbRow?.encryptedApiKey).not.toContain(validKey);
+      expect(dbRow?.keyHint).toBe('...9876');
+      expect(dbRow?.model).toBe('gemini-3-flash-preview');
+
+      // Статус Telegram-интеграции студии сразу отражает подключённый Gemini.
+      const telegramStatusWithKey = (
+        await head.agent.get(`/api/studios/${studioId}/telegram`).expect(200)
+      ).body as StudioTelegramStatusDto;
+      expect(telegramStatusWithKey.aiProvider).toBe('gemini');
+      expect(telegramStatusWithKey.aiModel).toBe('gemini-3-flash-preview');
+
+      // 6. DELETE 204 сбрасывает обратно на heuristic и идемпотентен.
+      await head.agent.delete(`/api/studios/${studioId}/ai`).expect(204);
+      await head.agent.delete(`/api/studios/${studioId}/ai`).expect(204);
+
+      const afterDeleteStatus = (
+        await head.agent.get(`/api/studios/${studioId}/ai`).expect(200)
+      ).body as StudioAiStatusDto;
+      expect(afterDeleteStatus.connected).toBe(false);
+      expect(afterDeleteStatus.mode).toBe('heuristic');
+      expect(afterDeleteStatus.model).toBe('local-heuristic');
+      expect(afterDeleteStatus.keyHint).toBeNull();
+
+      const telegramStatusAfterDelete = (
+        await head.agent.get(`/api/studios/${studioId}/telegram`).expect(200)
+      ).body as StudioTelegramStatusDto;
+      expect(telegramStatusAfterDelete.aiProvider).toBe('heuristic');
+      expect(telegramStatusAfterDelete.aiModel).toBe('local-heuristic');
+    });
   });
 });

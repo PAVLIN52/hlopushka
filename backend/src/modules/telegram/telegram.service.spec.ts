@@ -36,6 +36,7 @@ import type {
   ITelegramUpdate,
 } from '@/infrastructure/telegram/telegram-client.interface';
 
+import type { AiService } from '@/modules/ai/ai.service';
 import type {
   AttachmentRecord,
   AttachmentsRepository,
@@ -497,6 +498,17 @@ class FakeAiAnalyzer implements IAiMessageAnalyzer {
   }
 }
 
+class FakeAiService {
+  public readonly resolvedForStudios: string[] = [];
+
+  constructor(private readonly analyzer: IAiMessageAnalyzer) {}
+
+  public async resolveAnalyzerForStudio(studioId: string): Promise<IAiMessageAnalyzer> {
+    this.resolvedForStudios.push(studioId);
+    return this.analyzer;
+  }
+}
+
 class FakeInboxRepository {
   public readonly createdItems: CreateInboxItemData[] = [];
   private seq = 0;
@@ -691,6 +703,7 @@ describe('TelegramService', () => {
   let repo: FakeTelegramRepository;
   let telegram: FakeTelegramClient;
   let ai: FakeAiAnalyzer;
+  let aiService: FakeAiService;
   let inboxRepo: FakeInboxRepository;
   let inboxService: FakeInboxService;
   let attachmentsRepo: FakeAttachmentsRepository;
@@ -701,7 +714,7 @@ describe('TelegramService', () => {
     new TelegramService(
       repo as unknown as TelegramRepository,
       telegram,
-      ai,
+      aiService as unknown as AiService,
       inboxRepo as unknown as InboxRepository,
       inboxService as unknown as InboxService,
       attachmentsRepo as unknown as AttachmentsRepository,
@@ -713,6 +726,7 @@ describe('TelegramService', () => {
     repo = new FakeTelegramRepository();
     telegram = new FakeTelegramClient();
     ai = new FakeAiAnalyzer();
+    aiService = new FakeAiService(ai);
     inboxRepo = new FakeInboxRepository();
     inboxService = new FakeInboxService();
     attachmentsRepo = new FakeAttachmentsRepository();

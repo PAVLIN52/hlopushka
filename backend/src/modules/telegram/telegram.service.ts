@@ -23,7 +23,6 @@ import type {
 } from '@/core/patterns/strategy/ai-message-analyzer.interface';
 
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
-import { AI_MESSAGE_ANALYZER } from '@/infrastructure/ai/ai-provider.token';
 import type { IStorageProvider } from '@/infrastructure/storage';
 import {
   ITelegramCallbackQuery,
@@ -37,6 +36,7 @@ import {
   TELEGRAM_CLIENT,
 } from '@/infrastructure/telegram/telegram-client.interface';
 
+import { AiService } from '@/modules/ai/ai.service';
 import { AttachmentsRepository } from '@/modules/attachments/attachments.repository';
 import { InboxRepository } from '@/modules/inbox/inbox.repository';
 import { InboxService } from '@/modules/inbox/inbox.service';
@@ -340,7 +340,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly repo: TelegramRepository,
     @Inject(TELEGRAM_CLIENT) private readonly telegram: ITelegramClient,
-    @Inject(AI_MESSAGE_ANALYZER) private readonly ai: IAiMessageAnalyzer,
+    private readonly aiService: AiService,
     private readonly inboxRepo: InboxRepository,
     private readonly inboxService: InboxService,
     private readonly attachmentsRepo: AttachmentsRepository,
@@ -410,15 +410,18 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
 
   /** Возвращает сводный статус Telegram-бота, активного ИИ-провайдера и чатов студии. */
   public async getStudioStatus(studioId: string): Promise<StudioTelegramStatusDto> {
-    const chats = await this.repo.findStudioChats(studioId);
+    const [chats, analyzer] = await Promise.all([
+      this.repo.findStudioChats(studioId),
+      this.aiService.resolveAnalyzerForStudio(studioId),
+    ]);
     const botConfigured = this.telegram.isConfigured();
     const botUsername = await this.resolveBotUsername(botConfigured);
 
     return {
       botConfigured,
       botUsername,
-      aiProvider: this.ai.providerName,
-      aiModel: this.ai.modelName,
+      aiProvider: analyzer.providerName,
+      aiModel: analyzer.modelName,
       chats: chats.map((chat) => ({
         id: chat.id,
         studioId: chat.studioId,
@@ -847,9 +850,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     collected: ICollectedAddPayload,
   ): Promise<void> {
     const chatId = BigInt(message.chat.id);
-    const projects = await this.repo.findStudioProjects(studioContext.studioId);
-    const mediaParts = await this.collectMediaPartsForAi(collected.files);
-    const analysis = await this.ai.analyze({
+    const [projects, analyzer] = await Promise.all([
+      this.repo.findStudioProjects(studioContext.studioId),
+      this.aiService.resolveAnalyzerForStudio(studioContext.studioId),
+    ]);
+    const mediaParts = await this.collectMediaPartsForAi(collected.files, analyzer.providerName);
+    const analysis = await analyzer.analyze({
       messages: collected.messages,
       projects,
       ...(collected.projectHint ? { projectHint: collected.projectHint } : {}),
@@ -902,8 +908,9 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
   /** Загружает до 4 изображений/голосовых (до 8 МБ) для мультимодального разбора в Gemini. */
   private async collectMediaPartsForAi(
     files: readonly ITelegramStoredFileDescriptor[],
+    providerName: IAiMessageAnalyzer['providerName'],
   ): Promise<IAiMediaPart[]> {
-    if (!this.telegram.isConfigured() || this.ai.providerName !== 'gemini' || files.length === 0) {
+    if (!this.telegram.isConfigured() || providerName !== 'gemini' || files.length === 0) {
       return [];
     }
 
