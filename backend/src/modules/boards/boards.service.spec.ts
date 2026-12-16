@@ -13,7 +13,12 @@ import { Task } from '@/modules/tasks/entities/task.entity';
 import { TasksRepository } from '@/modules/tasks/tasks.repository';
 import { TasksService } from '@/modules/tasks/tasks.service';
 
-import { BoardsService, HISTORY_CLEANUP_INTERVAL_MS, HISTORY_TTL_MS } from './boards.service';
+import {
+  BoardsService,
+  HISTORY_CLEANUP_INTERVAL_MS,
+  HISTORY_TTL_MS,
+  MAX_PROJECT_HISTORIES,
+} from './boards.service';
 
 const PROJECT_A = '11111111-1111-4111-8111-111111111111';
 const PROJECT_B = '22222222-2222-4222-8222-222222222222';
@@ -379,6 +384,46 @@ describe('BoardsService (история команд, изоляция, TTL и d
       });
 
       nowSpy.mockRestore();
+    });
+
+    it('ограничивает размер histories по LRU (MAX_PROJECT_HISTORIES) и вытесняет наименее используемую запись', async () => {
+      const userIdFor = (index: number): string =>
+        `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+
+      for (let i = 0; i < MAX_PROJECT_HISTORIES; i += 1) {
+        const taskId = `task-${i}`;
+        mover.seed(makeTaskDto(taskId, Stage.TODO, 'a0', 0));
+        await service.moveTask(PROJECT_A, taskId, userIdFor(i), {
+          expectedVersion: 0,
+          toStage: Stage.IN_PROGRESS,
+        });
+      }
+
+      // Освежаем запись 0 через undo → теперь самой старой (LRU) становится запись 1.
+      await service.undo(PROJECT_A, userIdFor(0));
+
+      const overflowTaskId = 'task-overflow';
+      mover.seed(makeTaskDto(overflowTaskId, Stage.TODO, 'a0', 0));
+      await service.moveTask(PROJECT_A, overflowTaskId, userIdFor(MAX_PROJECT_HISTORIES), {
+        expectedVersion: 0,
+        toStage: Stage.IN_PROGRESS,
+      });
+
+      const internals = service as unknown as { histories: Map<string, unknown> };
+      expect(internals.histories.size).toBe(MAX_PROJECT_HISTORIES);
+      // Запись 0 сохранена (т.к. была недавно использована), запись 1 вытеснена.
+      expect(service.historyState(userIdFor(0), PROJECT_A)).toEqual({
+        canUndo: false,
+        canRedo: true,
+      });
+      expect(service.historyState(userIdFor(1), PROJECT_A)).toEqual({
+        canUndo: false,
+        canRedo: false,
+      });
+      expect(service.historyState(userIdFor(MAX_PROJECT_HISTORIES), PROJECT_A)).toEqual({
+        canUndo: true,
+        canRedo: false,
+      });
     });
   });
 

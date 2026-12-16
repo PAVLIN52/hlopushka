@@ -18,6 +18,9 @@ export const HISTORY_TTL_MS = 2 * 60 * 60 * 1000;
 /** Интервал фоновой очистки устаревших историй команд (10 минут). */
 export const HISTORY_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 
+/** Максимальное число одновременно хранимых в памяти историй (LRU-лимит). */
+export const MAX_PROJECT_HISTORIES = 500;
+
 interface IHistoryEntry {
   history: CommandHistory<TaskDto>;
   lastActivityAt: number;
@@ -77,9 +80,8 @@ export class BoardsService implements OnModuleDestroy {
       });
       const task = await entry.history.execute(command);
       entry.lastActivityAt = Date.now();
-      if (!existing) {
-        this.histories.set(key, entry);
-      }
+      this.touchEntry(key, entry);
+      this.enforceHistoryCap(entry.lastActivityAt);
       return { task, history: entry.history.state() };
     });
   }
@@ -93,6 +95,7 @@ export class BoardsService implements OnModuleDestroy {
         throw new ValidationException('Нет действий для отмены', null, ErrorCodes.NOTHING_TO_UNDO);
       }
       entry.lastActivityAt = Date.now();
+      this.touchEntry(key, entry);
       const task = await entry.history.undo();
       entry.lastActivityAt = Date.now();
       return { task, history: entry.history.state() };
@@ -108,6 +111,7 @@ export class BoardsService implements OnModuleDestroy {
         throw new ValidationException('Нет действий для повтора', null, ErrorCodes.NOTHING_TO_REDO);
       }
       entry.lastActivityAt = Date.now();
+      this.touchEntry(key, entry);
       const task = await entry.history.redo();
       entry.lastActivityAt = Date.now();
       return { task, history: entry.history.state() };
@@ -155,6 +159,21 @@ export class BoardsService implements OnModuleDestroy {
       return null;
     }
     return entry;
+  }
+
+  private touchEntry(key: string, entry: IHistoryEntry): void {
+    this.histories.delete(key);
+    this.histories.set(key, entry);
+  }
+
+  private enforceHistoryCap(now: number): void {
+    if (this.histories.size <= MAX_PROJECT_HISTORIES) return;
+    this.evictExpired(now);
+    while (this.histories.size > MAX_PROJECT_HISTORIES) {
+      const oldestKey = this.histories.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.histories.delete(oldestKey);
+    }
   }
 
   // Операции с историей одного пользователя в проекте выполняются строго последовательно.

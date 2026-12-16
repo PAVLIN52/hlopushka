@@ -1,3 +1,4 @@
+import { CustomException, ErrorCodes } from '@/core/exceptions';
 import { AppLogger } from '@/core/patterns/singleton';
 
 import {
@@ -5,6 +6,7 @@ import {
   IEditTelegramMessageInput,
   ISendTelegramMessageInput,
   ITelegramClient,
+  ITelegramDownloadFileOptions,
   ITelegramInlineKeyboardMarkup,
   ITelegramUpdate,
 } from './telegram-client.interface';
@@ -124,8 +126,18 @@ export class NoopTelegramClient implements ITelegramClient {
   }
 
   /** Возвращает детерминированный буфер `telegram-file:<fileId>` для офлайн- и E2E-тестов. */
-  public async downloadFile(fileId: string): Promise<IDownloadedTelegramFile> {
+  public async downloadFile(
+    fileId: string,
+    options?: ITelegramDownloadFileOptions,
+  ): Promise<IDownloadedTelegramFile> {
     const buffer = Buffer.from(`telegram-file:${fileId}`, 'utf8');
+    if (options?.maxBytes !== undefined && buffer.length > options.maxBytes) {
+      throw new CustomException(
+        'Размер файла Telegram превышает допустимый лимит',
+        buffer.length,
+        ErrorCodes.FILE_TOO_LARGE,
+      );
+    }
     this.logger.log(
       `Telegram не настроен: возвращён тестовый буфер для файла ${fileId} (${buffer.length} Б)`,
       LOG_CONTEXT,

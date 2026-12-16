@@ -4,6 +4,19 @@ export type LogLevel = 'LOG' | 'WARN' | 'ERROR' | 'DEBUG';
 /** Куда писать готовые строки журнала (по умолчанию — stdout/stderr). */
 export type LogSink = (line: string, level: LogLevel) => void;
 
+const ANSI_ESCAPE_SEQUENCE = /\u001b\[[0-9;]*[a-zA-Z]/g;
+const CONTROL_CHAR_SEQUENCE = /[\r\n\u0000-\u001f\u007f]/g;
+
+/** Очищает строку от ANSI-последовательностей и управляющих символов для защиты от log injection. */
+function sanitizeLogText(value: string): string {
+  return value.replace(ANSI_ESCAPE_SEQUENCE, '').replace(CONTROL_CHAR_SEQUENCE, (char) => {
+    if (char === '\r') return '\\r';
+    if (char === '\n') return '\\n';
+    if (char === '\t') return '\\t';
+    return `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`;
+  });
+}
+
 /**
  * Журнал приложения. Паттерн «Одиночка» (Singleton, принцип V конституции).
  *
@@ -51,8 +64,10 @@ export class AppLogger {
   }
 
   private write(level: LogLevel, message: string, context?: string): void {
-    const prefix = context ? `[${context}] ` : '';
-    this.emit(`${new Date().toISOString()} ${level.padEnd(5)} ${prefix}${message}`, level);
+    const safeContext = context ? sanitizeLogText(context) : '';
+    const safeMessage = sanitizeLogText(message);
+    const prefix = safeContext ? `[${safeContext}] ` : '';
+    this.emit(`${new Date().toISOString()} ${level.padEnd(5)} ${prefix}${safeMessage}`, level);
   }
 
   private emit(line: string, level: LogLevel): void {

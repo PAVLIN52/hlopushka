@@ -25,6 +25,7 @@ module.exports = {
       displayName: 'unit',
       rootDir: __dirname,
       testMatch: [
+        '<rootDir>/src/config/**/*.spec.ts',
         '<rootDir>/src/modules/**/*.spec.ts',
         '<rootDir>/src/common/**/*.spec.ts',
         '<rootDir>/src/infrastructure/**/*.spec.ts',

@@ -30,6 +30,11 @@ const LOG_CONTEXT = 'GoogleDriveStorage';
 const DEFAULT_ROOT_FOLDER_NAME = 'Хлопушка';
 const FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const RESUMABLE_CHUNK_SIZE_BYTES = 16 * 1024 * 1024;
+const FETCH_JSON_TIMEOUT_MS = 15_000;
+const CREATE_RESUMABLE_TIMEOUT_MS = 15_000;
+const ABORT_RESUMABLE_TIMEOUT_MS = 10_000;
+const DELETE_FILE_TIMEOUT_MS = 15_000;
+const UPLOAD_FILE_TIMEOUT_MS = 60_000;
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v2/userinfo';
@@ -60,6 +65,7 @@ interface IGoogleUserInfoResponse {
 interface IGoogleDriveFileItem {
   id?: string;
   name?: string;
+  mimeType?: string;
   webViewLink?: string;
   size?: string;
   parents?: string[];
@@ -83,6 +89,10 @@ function escapeDriveQueryValue(value: string): string {
 function sanitizeHeaderValue(value: string, fallback = ''): string {
   const cleaned = value.replace(/[\r\n]+/g, '').trim();
   return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function sanitizeFileName(value: string): string {
+  return value.replace(/[\r\n\0]+/g, ' ').trim();
 }
 
 function sanitizeFolderSegment(segment: string): string {
@@ -339,6 +349,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
         body: multipartBody,
       },
       'загрузка файла на Google Диск',
+      UPLOAD_FILE_TIMEOUT_MS,
     );
 
     if (!uploaded.id) {
@@ -390,9 +401,10 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            name: input.fileName,
+            name: sanitizeFileName(input.fileName),
             parents: [input.folderId],
           }),
+          signal: AbortSignal.timeout(CREATE_RESUMABLE_TIMEOUT_MS),
         },
       );
     } catch {
@@ -458,7 +470,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
 
     const accessToken = await this.refreshAccessToken(input.credentials);
     const file = await this.fetchJson<IGoogleDriveFileItem>(
-      `${GOOGLE_DRIVE_FILES_ENDPOINT}/${encodeURIComponent(providerFileId)}?fields=id,name,size,webViewLink,parents,trashed`,
+      `${GOOGLE_DRIVE_FILES_ENDPOINT}/${encodeURIComponent(providerFileId)}?fields=id,name,size,mimeType,parents,trashed,webViewLink`,
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -469,17 +481,39 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
     if (
       !file.id ||
       file.trashed === true ||
+      file.mimeType === FOLDER_MIME_TYPE ||
       !Array.isArray(file.parents) ||
       !file.parents.includes(input.expectedFolderId)
     ) {
       throw new ValidationException(
-        'Загруженный файл не принадлежит целевой папке проекта',
+        'Загруженный файл не принадлежит целевой папке проекта или является папкой',
         null,
         ErrorCodes.VALIDATION,
       );
     }
 
+    const expectedFileName = sanitizeFileName(input.fileName);
+    const actualFileName = typeof file.name === 'string' ? sanitizeFileName(file.name) : '';
+    if (expectedFileName.length > 0 && actualFileName !== expectedFileName) {
+      throw new ValidationException(
+        'Имя загруженного файла на Google Диске не соответствует заявленному',
+        { actualName: actualFileName, expectedName: expectedFileName },
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const parsedSize = file.size !== undefined ? Number(file.size) : Number.NaN;
+    if (
+      file.size !== undefined &&
+      (!Number.isFinite(parsedSize) || parsedSize !== input.expectedSizeBytes)
+    ) {
+      throw new ValidationException(
+        'Размер загруженного файла на Google Диске не соответствует заявленному',
+        { actualSize: file.size, expectedSize: input.expectedSizeBytes },
+        ErrorCodes.VALIDATION,
+      );
+    }
+
     const sizeBytes = Number.isFinite(parsedSize) ? parsedSize : input.expectedSizeBytes;
     const webViewLink = file.webViewLink || buildDriveFileUrl(file.id);
 
@@ -517,6 +551,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
       response = await fetch(uploadUrl, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(ABORT_RESUMABLE_TIMEOUT_MS),
       });
     } catch {
       this.logger.warn(
@@ -551,6 +586,7 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
       response = await fetch(url, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(DELETE_FILE_TIMEOUT_MS),
       });
     } catch {
       this.logger.error('Сетевая ошибка при удалении файла с Google Диска', LOG_CONTEXT);
@@ -739,10 +775,18 @@ export class GoogleDriveStorageProvider implements IStorageProvider {
     return this.config.googleDrive;
   }
 
-  private async fetchJson<T>(url: string, init: RequestInit, operation: string): Promise<T> {
+  private async fetchJson<T>(
+    url: string,
+    init: RequestInit,
+    operation: string,
+    timeoutMs = FETCH_JSON_TIMEOUT_MS,
+  ): Promise<T> {
     let response: Response;
     try {
-      response = await fetch(url, init);
+      response = await fetch(url, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(timeoutMs),
+      });
     } catch {
       this.logger.error(`Сетевая ошибка Google API (${operation})`, LOG_CONTEXT);
       throw new CustomException(

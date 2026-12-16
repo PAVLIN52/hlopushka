@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { Inject, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -6,7 +6,9 @@ import * as argon2 from 'argon2';
 
 import { AccessDeniedException, ErrorCodes, UnauthorizedException, ValidationException } from '@/core/exceptions';
 
+import { UUID } from '@/common/guards/access.utils';
 import { APP_CONFIG, AppConfig } from '@/config/app.config';
+import { notifySessionRevoked } from '@/infrastructure/realtime/board.gateway';
 
 import { User } from '@/modules/users/entities/user.entity';
 import { UsersRepository } from '@/modules/users/users.repository';
@@ -83,42 +85,48 @@ export class AuthService {
   }
 
   /**
-   * Обменивает refresh-токен на новую пару токенов (ротация).
+   * Обменивает refresh-токен на новую пару токенов (атомарная ротация под блокировкой пользователя).
    * @throws UnauthorizedException `AUTH_REQUIRED`
    */
   public async refresh(refreshToken: string | undefined): Promise<AuthResult> {
     const payload = await this.verifyRefresh(refreshToken);
     const now = new Date();
-    const session = await this.sessions.findById(payload.sid);
-    if (!session || session.userId !== payload.sub) throw this.unauthorized();
+    const next = await this.signTokenPair(payload.sub);
 
-    if (!this.sameHash(session.tokenHash, this.hashToken(refreshToken as string))) {
-      // Несовпадение хеша при отозванном токене — вероятно, кража.
-      if (session.revokedAt !== null) await this.sessions.revokeAllForUser(session.userId);
+    const rotation = await this.sessions.rotateRefreshSession({
+      sessionId: payload.sid,
+      userId: payload.sub,
+      presentedTokenHash: this.hashToken(refreshToken as string),
+      now,
+      nextSession: {
+        id: next.sid,
+        userId: payload.sub,
+        tokenHash: this.hashToken(next.tokens.refreshToken),
+        expiresAt: new Date(now.getTime() + REFRESH_TTL_SECONDS * 1000),
+      },
+    });
+
+    if (rotation.status === 'reused') {
+      notifySessionRevoked(rotation.userId);
+      throw this.unauthorized();
+    }
+    if (rotation.status !== 'rotated') {
       throw this.unauthorized();
     }
 
-    const consumed = await this.sessions.consumeActive(payload.sid, now);
-    if (!consumed) {
-      // Отозванный токен предъявлен повторно — вероятно, он украден.
-      const latest =
-        session.revokedAt !== null ? session : await this.sessions.findById(payload.sid);
-      if (latest && latest.revokedAt !== null) {
-        await this.sessions.revokeAllForUser(latest.userId);
-      }
-      throw this.unauthorized();
-    }
-
-    const user = await this.usersService.getById(session.userId).catch(() => {
+    const user = await this.usersService.getById(payload.sub).catch(() => {
       throw this.unauthorized();
     });
-    return { user, tokens: await this.issueTokens(user.id) };
+    return { user, tokens: next.tokens };
   }
 
-  /** Отзывает сессию, к которой относится refresh-токен. Ошибки игнорируются. */
+  /** Отзывает сессию, к которой относится refresh-токен, и закрывает realtime-соединения. */
   public async logout(refreshToken: string | undefined): Promise<void> {
     const payload = await this.verifyRefresh(refreshToken).catch(() => null);
-    if (payload) await this.sessions.update(payload.sid, { revokedAt: new Date() }).catch(() => undefined);
+    if (payload) {
+      await this.sessions.revokeSessionLocked(payload.sub, payload.sid).catch(() => undefined);
+      notifySessionRevoked(payload.sub);
+    }
   }
 
   /** @throws UnauthorizedException `AUTH_REQUIRED`, если пользователь удалён */
@@ -129,6 +137,17 @@ export class AuthService {
   }
 
   private async issueTokens(userId: string): Promise<TokenPair> {
+    const { sid, tokens } = await this.signTokenPair(userId);
+    await this.sessions.create({
+      id: sid,
+      userId,
+      tokenHash: this.hashToken(tokens.refreshToken),
+      expiresAt: new Date(Date.now() + REFRESH_TTL_SECONDS * 1000),
+    });
+    return tokens;
+  }
+
+  private async signTokenPair(userId: string): Promise<{ sid: string; tokens: TokenPair }> {
     const sid = randomUUID();
     const refreshPayload: RefreshPayload = { sub: userId, sid, typ: 'refresh' };
     const accessPayload: AccessPayload = { sub: userId, typ: 'access' };
@@ -140,20 +159,25 @@ export class AuthService {
       secret: this.config.jwtAccessSecret,
       expiresIn: ACCESS_TTL_SECONDS,
     });
-    await this.sessions.create({
-      id: sid,
-      userId,
-      tokenHash: this.hashToken(refreshToken),
-      expiresAt: new Date(Date.now() + REFRESH_TTL_SECONDS * 1000),
-    });
-    return { accessToken, refreshToken };
+    return { sid, tokens: { accessToken, refreshToken } };
   }
 
   private async verifyRefresh(token: string | undefined): Promise<RefreshPayload> {
     if (!token) throw this.unauthorized();
     try {
-      const payload = await this.jwt.verifyAsync<RefreshPayload>(token, { secret: this.config.jwtRefreshSecret });
-      if (payload.typ !== 'refresh') throw this.unauthorized();
+      const payload = await this.jwt.verifyAsync<RefreshPayload>(token, {
+        secret: this.config.jwtRefreshSecret,
+        algorithms: ['HS256'],
+      });
+      if (
+        payload.typ !== 'refresh' ||
+        typeof payload.sub !== 'string' ||
+        typeof payload.sid !== 'string' ||
+        !UUID.test(payload.sub) ||
+        !UUID.test(payload.sid)
+      ) {
+        throw this.unauthorized();
+      }
       return payload;
     } catch {
       throw this.unauthorized();
@@ -163,12 +187,6 @@ export class AuthService {
   /** Refresh-токен случайный и длинный, поэтому достаточно быстрого SHA-256. */
   private hashToken(token: string): string {
     return createHash('sha256').update(token).digest('hex');
-  }
-
-  private sameHash(a: string, b: string): boolean {
-    const left = Buffer.from(a);
-    const right = Buffer.from(b);
-    return left.length === right.length && timingSafeEqual(left, right);
   }
 
   private getDummyHash(): Promise<string> {

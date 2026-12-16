@@ -25,7 +25,7 @@ import {
   UpdateProjectEventData,
 } from './entities/project-event.entity';
 import { EventsRepository } from './events.repository';
-import { EventsService } from './events.service';
+import { EventsService, INVITE_SEND_TIMEOUT_MS } from './events.service';
 
 const STUDIO_ID = '11111111-1111-4111-8111-111111111111';
 const PROJECT_1 = '22222222-2222-4222-8222-222222222222';
@@ -343,6 +343,58 @@ describe('EventsService (002-calendar-shifts, Issue #50)', () => {
         'EventsService',
       );
       errorSpy.mockRestore();
+    });
+
+    it('перехватывает ошибку сборки .ics внутри sendInviteSafe и не ломает создание события', async () => {
+      const errorSpy = jest.spyOn(AppLogger.getInstance(), 'error').mockImplementation(() => undefined);
+      const originalEmail = USERS[BORYA_ID]!.email;
+      USERS[BORYA_ID]!.email = 'borya@hlopushka.test\r\nX-INJECTED:1';
+
+      try {
+        const created = await service.create(PROJECT_1, ANYA_ID, {
+          title: 'Смена с битым email в БД',
+          startAt: '2026-12-11T09:00:00.000Z',
+          endAt: '2026-12-11T15:00:00.000Z',
+          participantIds: [BORYA_ID],
+        });
+
+        expect(created.title).toBe('Смена с битым email в БД');
+        expect(sender.sent).toHaveLength(0);
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Не удалось отправить календарное приглашение'),
+          'EventsService',
+        );
+      } finally {
+        USERS[BORYA_ID]!.email = originalEmail;
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('не блокирует создание события бесконечно при зависшем SMTP (таймаут sendInviteSafe)', async () => {
+      jest.useFakeTimers();
+      const errorSpy = jest.spyOn(AppLogger.getInstance(), 'error').mockImplementation(() => undefined);
+      jest.spyOn(sender, 'sendInvite').mockImplementation(() => new Promise<void>(() => undefined));
+
+      try {
+        const createPromise = service.create(PROJECT_1, ANYA_ID, {
+          title: 'Смена при зависшем SMTP',
+          startAt: '2026-12-11T09:00:00.000Z',
+          endAt: '2026-12-11T15:00:00.000Z',
+          participantIds: [BORYA_ID],
+        });
+
+        await jest.advanceTimersByTimeAsync(INVITE_SEND_TIMEOUT_MS + 50);
+        const created = await createPromise;
+
+        expect(created.title).toBe('Смена при зависшем SMTP');
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Превышен таймаут отправки приглашения'),
+          'EventsService',
+        );
+      } finally {
+        errorSpy.mockRestore();
+        jest.useRealTimers();
+      }
     });
 
     it('отклоняет событие со временем, если endAt <= startAt (EVENT_TIME_INVALID)', async () => {

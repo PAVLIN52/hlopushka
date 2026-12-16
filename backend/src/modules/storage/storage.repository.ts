@@ -70,6 +70,53 @@ export class StorageRepository {
     return this.toRecord(row);
   }
 
+  /**
+   * Атомарно проверяет в транзакции, что `connectedById` всё ещё является `HEAD` студии,
+   * и только тогда создаёт/перезаписывает подключение хранилища (защита от TOCTOU).
+   * Возвращает `null`, если пользователь больше не руководитель студии.
+   */
+  public async upsertConnectionIfHead(
+    data: UpsertStudioStorageConnectionData,
+  ): Promise<StudioStorageConnectionRecord | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const membership = await tx.studioMember.findUnique({
+        where: {
+          studioId_userId: {
+            studioId: data.studioId,
+            userId: data.connectedById,
+          },
+        },
+        select: { role: true },
+      });
+
+      if (!membership || membership.role !== StudioRole.HEAD) {
+        return null;
+      }
+
+      const row = await tx.studioStorageConnection.upsert({
+        where: { studioId: data.studioId },
+        create: {
+          studioId: data.studioId,
+          provider: data.provider,
+          encryptedRefreshToken: data.encryptedRefreshToken,
+          accountEmail: data.accountEmail,
+          rootFolderId: data.rootFolderId,
+          rootFolderName: data.rootFolderName,
+          connectedById: data.connectedById,
+        },
+        update: {
+          provider: data.provider,
+          encryptedRefreshToken: data.encryptedRefreshToken,
+          accountEmail: data.accountEmail,
+          rootFolderId: data.rootFolderId,
+          rootFolderName: data.rootFolderName,
+          connectedById: data.connectedById,
+        },
+      });
+      return this.toRecord(row);
+    });
+  }
+
   /** Удаляет подключение облачного хранилища студии; возвращает `true`, если запись существовала. */
   public async deleteByStudioId(studioId: string): Promise<boolean> {
     const result = await this.prisma.studioStorageConnection.deleteMany({

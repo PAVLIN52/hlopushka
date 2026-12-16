@@ -22,6 +22,7 @@ import {
   CalendarExporter,
   ICalendarAttendee,
   IcsInviteExportStrategy,
+  normalizeIcsSingleLine,
 } from '@/core/patterns/strategy';
 
 import {
@@ -43,6 +44,9 @@ import {
 import { EventsRepository } from './events.repository';
 
 const LOG_CONTEXT = 'EventsService';
+
+/** Максимальное время ожидания отправки SMTP-приглашения в HTTP-обработчике. */
+export const INVITE_SEND_TIMEOUT_MS = 10_000;
 
 function toIcsPartstat(status: RsvpStatus): ICalendarAttendee['partstat'] {
   if (status === RsvpStatus.ACCEPTED) return 'ACCEPTED';
@@ -401,25 +405,25 @@ export class EventsService {
     sequence: number,
   ): string {
     return this.exporter.build({
-      calendarName: `Хлопушка — ${event.projectTitle}`,
+      calendarName: normalizeIcsSingleLine(`Хлопушка — ${event.projectTitle}`),
       method,
       events: [
         {
           uid: `event-${event.id}@hlopushka`,
-          summary: event.title,
+          summary: normalizeIcsSingleLine(event.title),
           description: event.description,
-          location: event.location,
+          location: event.location ? normalizeIcsSingleLine(event.location) : event.location,
           startAt: event.startAt,
           endAt: event.endAt,
           allDay: event.allDay,
           sequence,
           dtstamp: new Date(),
           organizer: {
-            name: event.createdBy.name,
+            name: normalizeIcsSingleLine(event.createdBy.name),
             email: event.createdBy.email,
           },
           attendees: attendees.map((participant) => ({
-            name: participant.name,
+            name: normalizeIcsSingleLine(participant.name),
             email: participant.email,
             partstat: toIcsPartstat(participant.rsvpStatus),
           })),
@@ -436,18 +440,19 @@ export class EventsService {
   ): Promise<void> {
     if (recipients.length === 0) return;
 
-    const attendeesForIcs = method === 'CANCEL' ? recipients : event.participants;
-    const icsContent = this.buildInviteIcs(event, method, attendeesForIcs, sequence);
-    const subject =
-      method === 'CANCEL'
-        ? `Отмена: ${event.title} (${event.projectTitle})`
-        : `Приглашение: ${event.title} (${event.projectTitle})`;
-    const text = this.buildInviteEmailText(event, method);
-
     try {
-      await this.inviteSender.sendInvite({
+      const attendeesForIcs = method === 'CANCEL' ? recipients : event.participants;
+      const icsContent = this.buildInviteIcs(event, method, attendeesForIcs, sequence);
+      const subject = normalizeIcsSingleLine(
+        method === 'CANCEL'
+          ? `Отмена: ${event.title} (${event.projectTitle})`
+          : `Приглашение: ${event.title} (${event.projectTitle})`,
+      );
+      const text = this.buildInviteEmailText(event, method);
+
+      const sendPromise = this.inviteSender.sendInvite({
         to: recipients.map((participant) => ({
-          name: participant.name,
+          name: normalizeIcsSingleLine(participant.name),
           email: participant.email,
         })),
         subject,
@@ -455,6 +460,35 @@ export class EventsService {
         method,
         icsContent,
       });
+
+      let timedOut = false;
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutId = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Превышен таймаут отправки приглашения (${INVITE_SEND_TIMEOUT_MS} мс)`));
+        }, INVITE_SEND_TIMEOUT_MS);
+        timeoutId.unref();
+      });
+
+      // Исключаем UnhandledPromiseRejection, если медленный SMTP завершится с ошибкой после таймаута.
+      sendPromise.catch((lateErr: unknown) => {
+        if (timedOut) {
+          const reason = lateErr instanceof Error ? lateErr.message : String(lateErr);
+          this.logger.error(
+            `Отложенная ошибка отправки приглашения (${method}) для события ${event.id}: ${reason}`,
+            LOG_CONTEXT,
+          );
+        }
+      });
+
+      try {
+        await Promise.race([sendPromise, timeoutPromise]);
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+        }
+      }
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);
       this.logger.error(

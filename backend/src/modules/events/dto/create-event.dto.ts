@@ -1,5 +1,6 @@
 import { Transform } from 'class-transformer';
 import {
+  ArrayMaxSize,
   IsArray,
   IsBoolean,
   IsISO8601,
@@ -29,6 +30,7 @@ export class CreateEventDto implements CreateProjectEventDto {
 
   @IsOptional()
   @IsString({ message: 'Описание события должно быть строкой' })
+  @MaxLength(10_000, { message: 'Описание события должно содержать не более 10000 символов' })
   public description?: string;
 
   @IsOptional()
@@ -50,6 +52,7 @@ export class CreateEventDto implements CreateProjectEventDto {
 
   @IsOptional()
   @IsArray({ message: 'Список участников должен быть массивом' })
+  @ArrayMaxSize(50, { message: 'Список участников не может содержать более 50 человек' })
   @IsUUID('4', { each: true, message: 'Каждый идентификатор участника должен быть валидным UUID v4' })
   public participantIds?: string[];
 }

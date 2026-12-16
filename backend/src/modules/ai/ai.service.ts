@@ -95,7 +95,7 @@ export class AiService {
 
     await this.validateGeminiKey(apiKey, model);
 
-    const encryptedApiKey = this.cipher.encrypt(apiKey);
+    const encryptedApiKey = this.cipher.encrypt(apiKey, `studio-ai:${studioId}`);
     const keyHint = `...${apiKey.slice(-4)}`;
 
     const saved = await this.repo.upsert({
@@ -131,7 +131,7 @@ export class AiService {
     const row = await this.repo.findByStudioId(studioId);
     if (row) {
       try {
-        const apiKey = this.cipher.decrypt(row.encryptedApiKey);
+        const apiKey = this.cipher.decrypt(row.encryptedApiKey, `studio-ai:${studioId}`);
         return new GeminiAiProvider({
           apiKey,
           model: row.model,
