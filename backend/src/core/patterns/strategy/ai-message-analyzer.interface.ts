@@ -14,12 +14,21 @@ export interface IAiSourceMessage {
   readonly sentAt?: string;
 }
 
+/** Медиа-вложение (изображение/скриншот или голосовое), передаваемое мультимодальной модели. */
+export interface IAiMediaPart {
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly fileName?: string;
+}
+
 /** Входные данные для ИИ-анализа фрагмента переписки или пересланного сообщения. */
 export interface IAiMessageAnalysisInput {
   readonly messages: readonly IAiSourceMessage[];
   readonly projects: readonly IAiProjectCandidate[];
   /** Необязательная подсказка названия проекта из команды (`/add Артленд`). */
   readonly projectHint?: string;
+  /** Прикреплённые изображения (скриншоты писем, правок) и аудио для мультимодального анализа. */
+  readonly mediaParts?: readonly IAiMediaPart[];
 }
 
 /** Структурированный результат разбора переписки для создания карточки в «Пачке». */

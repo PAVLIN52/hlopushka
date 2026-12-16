@@ -9,7 +9,7 @@ import {
 
 const DEFAULT_TITLE = 'Материалы из Telegram';
 const MAX_TITLE_LENGTH = 140;
-const MAX_SUMMARY_LENGTH = 500;
+const MAX_SUMMARY_LENGTH = 800;
 const MIN_VALID_YEAR = 2000;
 const MAX_VALID_YEAR = 2100;
 
@@ -379,19 +379,28 @@ export function buildAiAnalysisPrompt(input: IAiMessageAnalysisInput): string {
     ? `\nПодсказка проекта от пользователя: "${input.projectHint.trim()}"\n`
     : '';
 
+  const mediaHintBlock =
+    input.mediaParts && input.mediaParts.length > 0
+      ? `\nПриложено медиафайлов для анализа: ${input.mediaParts.length} (внимательно прочитай ВЕСЬ текст на скриншотах/фото и расшифруй голосовые сообщения!).\n`
+      : '';
+
   return [
     'Ты ассистент продюсера видеопродакшн-студии «Хлопушка».',
-    'Проанализируй сообщения из Telegram и верни строго один JSON-объект без пояснений вокруг.',
+    'Проанализируй сообщения и все приложенные изображения/аудио из Telegram и верни строго один JSON-объект без пояснений вокруг.',
     '',
     'Формат JSON:',
     '{',
-    '  "title": "короткий заголовок карточки на русском до 140 символов",',
-    '  "summary": "чистая краткая выжимка сути и правок на русском до 500 символов",',
+    '  "title": "короткий и точный заголовок задачи на русском до 140 символов",',
+    '  "summary": "подробная выжимка сути и конкретных правок на русском до 800 символов (включая точный текст титров, цитаты и таймкоды с приложенных скриншотов/фото)",',
     '  "suggestedProjectId": "id подходящего проекта из списка ниже или null",',
     '  "suggestedProjectTitle": "название выбранного проекта или null",',
     '  "suggestedTaskType": "SHOOTING | EDITING | COLOR | SOUND | GRAPHICS | OTHER",',
-    '  "suggestedDeadline": "YYYY-MM-DD (если в сообщениях указана дата дедлайна) или null"',
+    '  "suggestedDeadline": "YYYY-MM-DD (если в сообщениях или на скриншотах указана дата дедлайна) или null"',
     '}',
+    '',
+    'Правила разбора изображений и аудио:',
+    '- Если приложен скриншот письма, переписки, слайда или кадра — обязательно прочитай весь текст на картинке (тему, правки, точные формулировки титров/замен, имена, даты) и отрази ключевые детали в title и summary.',
+    '- Если приложено голосовое/аудио — расшифруй смысл и включи все конкретные требования и таймкоды в summary.',
     '',
     'Правила выбора suggestedTaskType:',
     '- SHOOTING — съёмка, смена, камеры, объективы, свет, локации',
@@ -404,6 +413,7 @@ export function buildAiAnalysisPrompt(input: IAiMessageAnalysisInput): string {
     'Активные проекты студии:',
     projectsBlock,
     hintBlock,
+    mediaHintBlock,
     'Сообщения из Telegram:',
     messagesBlock,
   ]

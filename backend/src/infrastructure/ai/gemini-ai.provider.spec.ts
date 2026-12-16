@@ -252,4 +252,69 @@ describe('GeminiAiProvider (инфраструктурная стратегия 
     expect(fallbackAfterGarbage.suggestedTaskType).toBe(TaskType.COLOR);
     expect(logLines.join('\n')).not.toContain(secretApiKey);
   });
+
+  it('передаёт приложенные изображения и аудио как inlineData для мультимодального анализа', async () => {
+    const fetchMock = jest
+      .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        title: 'Поправить титр на МФК «СИТИ 4» prime-класса',
+                        summary: 'Со скриншота письма: заменить титр на МФК «СИТИ 4» prime-класса.',
+                        suggestedProjectId: 'proj-artland',
+                        suggestedTaskType: 'GRAPHICS',
+                        suggestedDeadline: null,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    global.fetch = fetchMock;
+
+    const provider = new GeminiAiProvider(
+      {
+        apiKey: secretApiKey,
+        model: 'gemini-3.5-flash-lite',
+        baseUrl: proxyBaseUrl,
+      },
+      { retryDelayMs: 0 },
+    );
+
+    const result = await provider.analyze({
+      ...sampleInput,
+      mediaParts: [
+        {
+          mimeType: 'image/jpeg',
+          dataBase64: Buffer.from('fake-jpeg-bytes').toString('base64'),
+          fileName: 'email-screenshot.jpg',
+        },
+      ],
+    });
+
+    expect(result.title).toContain('СИТИ 4');
+    expect(result.suggestedTaskType).toBe(TaskType.GRAPHICS);
+
+    const [, init] = fetchMock.mock.calls[0]!;
+    const sentBody = JSON.parse(String(init?.body)) as {
+      contents: Array<{ parts: Array<Record<string, unknown>> }>;
+    };
+    expect(sentBody.contents[0]?.parts).toHaveLength(2);
+    expect(sentBody.contents[0]?.parts[1]).toEqual({
+      inlineData: {
+        mimeType: 'image/jpeg',
+        data: Buffer.from('fake-jpeg-bytes').toString('base64'),
+      },
+    });
+  });
 });
