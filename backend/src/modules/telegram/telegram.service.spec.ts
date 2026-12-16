@@ -957,7 +957,7 @@ describe('TelegramService', () => {
       expect(callbackDatas).toContain(`tg:save:${draft?.id}`);
       expect(callbackDatas).toContain(`tg:pick:${draft?.id}`);
       expect(callbackDatas).toContain(`tg:task:${draft?.id}`);
-      expect(callbackDatas).toContain(`tg:notify:${draft?.id}`);
+      expect(callbackDatas).toContain(`tg:tasknotify:${draft?.id}`);
       expect(callbackDatas).toContain(`tg:cancel:${draft?.id}`);
     });
 
@@ -1044,7 +1044,7 @@ describe('TelegramService', () => {
       expect(ai.calls[0]?.messages[0]?.senderName).toBe('Заказчик Иван');
       expect(repo.drafts.size).toBe(1);
       expect(telegram.sentMessages).toHaveLength(1);
-      expect(telegram.sentMessages[0]?.text).toContain('📥 Новый материал');
+      expect(telegram.sentMessages[0]?.text).toContain('📋 Новая задача');
       expect(telegram.sentMessages[0]?.text).not.toMatch(/пачк/i);
     });
 
@@ -1094,7 +1094,7 @@ describe('TelegramService', () => {
       expect(telegram.sentMessages).toHaveLength(1);
 
       const cardText = telegram.sentMessages[0]?.text ?? '';
-      expect(cardText).toContain('📥 Новый материал');
+      expect(cardText).toContain('📋 Новая задача');
       expect(cardText).toContain('🔗 Ссылок: 1');
       // Дублирующая строка «Павел: Звук Артленд!» не выводится как 📝 summary.
       expect(cardText).not.toContain('📝');
