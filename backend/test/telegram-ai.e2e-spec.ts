@@ -8,9 +8,12 @@ import {
   InboxItemDto,
   InboxSource,
   Stage,
+  StorageProvider,
   StudioAiStatusDto,
   StudioRole,
   StudioTelegramStatusDto,
+  TaskDto,
+  TaskType,
   TelegramLinkCodeDto,
   TelegramUserStatusDto,
 } from '@hlopushka/shared';
@@ -307,6 +310,175 @@ describe('Telegram-бот (/add) и ИИ-разбор материалов (004)
     const unlinkedMe = (await head.agent.get('/api/telegram/me').expect(200))
       .body as TelegramUserStatusDto;
     expect(unlinkedMe.linked).toBe(false);
+  });
+
+  it('дополняет существующую задачу через webhook-цепочку tg:tpick → tg:ts → tg:tan и прикрепляет ссылку к taskId', async () => {
+    // 1. Создаём существующую задачу в проекте «Артленд».
+    const createTaskRes = await head.agent
+      .post(`/api/projects/${projectId}/tasks`)
+      .send({
+        title: 'Монтаж ролика Артленд',
+        description: 'Исходное описание задачи',
+        type: TaskType.EDITING,
+      })
+      .expect(201);
+    const existingTask = (createTaskRes.body as { task: TaskDto }).task;
+
+    // 2. Привязываем Telegram-аккаунты руководителя и участника проекта.
+    const headCode = (await head.agent.post('/api/telegram/me/link-code').expect(201))
+      .body as TelegramLinkCodeDto;
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 200,
+        message: {
+          message_id: 30,
+          from: { id: 6001, first_name: 'Аня', username: 'anya_prod' },
+          chat: { id: 6001, type: 'private' },
+          text: `/start ${headCode.code}`,
+        },
+      })
+      .expect(200);
+
+    const memberCode = (await member.agent.post('/api/telegram/me/link-code').expect(201))
+      .body as TelegramLinkCodeDto;
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 201,
+        message: {
+          message_id: 31,
+          from: { id: 6002, first_name: 'Боря', username: 'borya_edit' },
+          chat: { id: 6002, type: 'private' },
+          text: `/start ${memberCode.code}`,
+        },
+      })
+      .expect(200);
+
+    noopClient?.clear();
+
+    // 3. Пересылаем сообщение клиента с текстом и ссылкой Google Диска в личку боту.
+    const driveUrl = 'https://drive.google.com/drive/folders/e2e-append-123';
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 202,
+        message: {
+          message_id: 32,
+          from: { id: 6001, first_name: 'Аня' },
+          chat: { id: 6001, type: 'private' },
+          forward_sender_name: 'Клиент Олег',
+          text: `По проекту Артленд докинул референсы для монтажа: ${driveUrl}`,
+        },
+      })
+      .expect(200);
+
+    const prisma = app.get(PrismaService);
+    const drafts = await prisma.telegramPendingDraft.findMany({ where: { studioId } });
+    expect(drafts).toHaveLength(1);
+    const draft = drafts[0]!;
+    expect(draft.suggestedProjectId).toBe(projectId);
+
+    const draftButtons =
+      noopClient?.sentMessages.at(-1)?.replyMarkup?.inline_keyboard.flat() ?? [];
+    expect(draftButtons.map((b) => b.callback_data)).toContain(`tg:tpick:${draft.id}`);
+
+    // 4. Нажимаем «📎 В существующую задачу» (tg:tpick:<draftId>).
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 203,
+        callback_query: {
+          id: 'cb-e2e-tpick',
+          from: { id: 6001, first_name: 'Аня' },
+          message: { message_id: 40, chat: { id: 6001, type: 'private' } },
+          data: `tg:tpick:${draft.id}`,
+        },
+      })
+      .expect(200);
+
+    const taskShort8 = existingTask.id.slice(0, 8);
+    const taskPickerButtons =
+      noopClient?.editedMessages.at(-1)?.replyMarkup?.inline_keyboard.flat() ?? [];
+    for (const btn of taskPickerButtons) {
+      expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+    }
+    expect(taskPickerButtons.map((b) => b.callback_data)).toContain(
+      `tg:ts:${draft.id}:${taskShort8}`,
+    );
+
+    // 5. Выбираем задачу (tg:ts:<draftId>:<taskShort8>) -> экран подтверждения.
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 204,
+        callback_query: {
+          id: 'cb-e2e-ts',
+          from: { id: 6001, first_name: 'Аня' },
+          message: { message_id: 40, chat: { id: 6001, type: 'private' } },
+          data: `tg:ts:${draft.id}:${taskShort8}`,
+        },
+      })
+      .expect(200);
+
+    const confirmMsg = noopClient?.editedMessages.at(-1);
+    expect(confirmMsg?.text).toContain('📎 Добавить в задачу');
+    expect(confirmMsg?.text).toContain('Монтаж ролика Артленд');
+    expect(confirmMsg?.text).toContain('🔗 Ссылок: 1');
+
+    // 6. Подтверждаем «🔔 Добавить и уведомить» (tg:tan:<draftId>:<taskShort8>).
+    await request(app.getHttpServer())
+      .post('/api/telegram/webhook')
+      .set('x-telegram-bot-api-secret-token', webhookSecret)
+      .send({
+        update_id: 205,
+        callback_query: {
+          id: 'cb-e2e-tan',
+          from: { id: 6001, first_name: 'Аня' },
+          message: { message_id: 40, chat: { id: 6001, type: 'private' } },
+          data: `tg:tan:${draft.id}:${taskShort8}`,
+        },
+      })
+      .expect(200);
+
+    // Ждём завершения фоновой доставки Telegram-уведомления.
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+    // Проверяем состояние БД: черновик удалён, InboxItem не создавался, Task.description дополнен.
+    expect(await prisma.telegramPendingDraft.findUnique({ where: { id: draft.id } })).toBeNull();
+    expect(await prisma.inboxItem.count({ where: { projectId } })).toBe(0);
+
+    const updatedTask = await prisma.task.findUnique({ where: { id: existingTask.id } });
+    expect(updatedTask).not.toBeNull();
+    expect(updatedTask?.description).toContain('Исходное описание задачи');
+    expect(updatedTask?.description).toContain('--- Дополнение из Telegram (');
+    expect(updatedTask?.description).toContain('Клиент Олег) ---');
+    expect(updatedTask?.description).toContain(driveUrl);
+    expect(updatedTask?.version).toBeGreaterThan(existingTask.version);
+
+    // Проверяем Attachment: привязан напрямую к taskId с inboxItemId === null.
+    const attachments = await prisma.attachment.findMany({ where: { projectId } });
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0]).toMatchObject({
+      projectId,
+      taskId: existingTask.id,
+      inboxItemId: null,
+      provider: StorageProvider.EXTERNAL_LINK,
+      name: 'Google Диск',
+      webViewLink: driveUrl,
+      uploadedById: head.id,
+    });
+
+    // Проверяем уведомление участнику проекта (Боря, tgId 6002).
+    const memberNotif = noopClient?.sentMessages.find((msg) => msg.chatId === '6002');
+    expect(memberNotif).toBeDefined();
+    expect(memberNotif?.text).toContain('📎 Дополнение к задаче «Монтаж ролика Артленд»');
+    expect(memberNotif?.text).toContain('🔗 Ссылок: 1');
   });
 
   describe('BYOK Gemini API-ключ студии (/api/studios/:studioId/ai)', () => {

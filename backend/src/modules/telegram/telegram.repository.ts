@@ -3,23 +3,43 @@ import { randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { Prisma, TelegramLinkKind } from '@prisma/client';
 
-import { StudioRole, TaskType } from '@hlopushka/shared';
+import { Priority, Stage, StudioRole, TaskDto, TaskType } from '@hlopushka/shared';
 
 import { ConflictException, ErrorCodes, NotFoundException } from '@/core/exceptions';
+import { isTaskOverdue } from '@/core/iterators';
 
 import { PrismaService } from '@/infrastructure/prisma/prisma.service';
 import type { ITelegramStoredFileDescriptor } from '@/infrastructure/telegram/telegram-client.interface';
 
 const MAX_BUFFERED_MESSAGES_PER_CHAT = 50;
 const MAX_NOTIFICATION_RECIPIENTS = 50;
+const MAX_PICKER_TASKS_LIMIT = 40;
+const DEFAULT_MAX_TASK_DESCRIPTION_LENGTH = 10_000;
 const LINK_CODE_RANDOM_BYTES = 6;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TASK_ID_PREFIX_PATTERN = /^[0-9a-f-]+$/i;
 
 const CHAT_LINK_INCLUDE = {
   linkedBy: { select: { id: true, name: true } },
   studio: { select: { name: true } },
 } as const;
 
+const TASK_SUMMARY_SELECT = {
+  id: true,
+  projectId: true,
+  title: true,
+  stage: true,
+  description: true,
+  assigneeId: true,
+  updatedAt: true,
+} as const;
+
+const TASK_WITH_ASSIGNEE_INCLUDE = {
+  assignee: { select: { id: true, name: true } },
+} as const;
+
 type ChatLinkRow = Prisma.TelegramChatLinkGetPayload<{ include: typeof CHAT_LINK_INCLUDE }>;
+type TaskSummaryRow = Prisma.TaskGetPayload<{ select: typeof TASK_SUMMARY_SELECT }>;
 
 /** Профиль пользователя с данными привязки Telegram и настройкой уведомлений. */
 export interface IUserTelegramProfile {
@@ -88,6 +108,17 @@ export interface IStudioProjectWithStudio {
   readonly title: string;
   readonly studioId: string;
   readonly studioName: string;
+}
+
+/** Краткая информация о задаче проекта для выбора и дополнения из Telegram-бота. */
+export interface IProjectTaskSummary {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly stage: Stage;
+  readonly description: string | null;
+  readonly assigneeId: string | null;
+  readonly updatedAt: Date;
 }
 
 /** Информация об участнике проекта для отправки Telegram-уведомлений. */
@@ -641,6 +672,140 @@ export class TelegramRepository {
   }
 
   /**
+   * Возвращает до `limit` задач проекта для выбора в Telegram:
+   * сначала активные этапы (`TODO`, `IN_PROGRESS`, `REVISIONS`), затем `DONE`,
+   * внутри каждой группы — по `updatedAt` от новых к старым.
+   */
+  public async findProjectTasksForPicker(
+    projectId: string,
+    limit: number = MAX_PICKER_TASKS_LIMIT,
+  ): Promise<IProjectTaskSummary[]> {
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    const rows = await this.prisma.task.findMany({
+      where: { projectId },
+      select: TASK_SUMMARY_SELECT,
+      orderBy: [{ updatedAt: 'desc' }],
+      take: safeLimit,
+    });
+
+    return rows
+      .map((row) => this.toTaskSummary(row))
+      .sort((a, b) => {
+        const aDone = a.stage === Stage.DONE ? 1 : 0;
+        const bDone = b.stage === Stage.DONE ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        return b.updatedAt.getTime() - a.updatedAt.getTime();
+      });
+  }
+
+  /**
+   * Безопасно ищет задачу строго внутри `projectId` по полному UUID
+   * или по короткому префиксу идентификатора (например, 8 символов из `callback_data`).
+   */
+  public async findProjectTaskByIdOrPrefix(
+    projectId: string,
+    idOrPrefix: string,
+  ): Promise<IProjectTaskSummary | null> {
+    const normalized = idOrPrefix.trim().toLowerCase();
+    if (normalized.length === 0 || !TASK_ID_PREFIX_PATTERN.test(normalized)) {
+      return null;
+    }
+
+    if (UUID_PATTERN.test(normalized)) {
+      const exact = await this.prisma.task.findFirst({
+        where: { id: normalized, projectId },
+        select: TASK_SUMMARY_SELECT,
+      });
+      return exact ? this.toTaskSummary(exact) : null;
+    }
+
+    const rows = await this.prisma.task.findMany({
+      where: { projectId },
+      select: TASK_SUMMARY_SELECT,
+      orderBy: [{ updatedAt: 'desc' }],
+    });
+
+    const matched =
+      rows.find((row) => row.id.toLowerCase() === normalized) ??
+      rows.find((row) => row.id.toLowerCase().startsWith(normalized));
+
+    return matched ? this.toTaskSummary(matched) : null;
+  }
+
+  /**
+   * Атомарно (в транзакции) дописывает текстовый блок в описание задачи строго внутри `projectId`
+   * с ограничением длины `maxLength` и увеличением версии карточки.
+   */
+  public async appendDescriptionToTask(
+    projectId: string,
+    taskId: string,
+    appendedBlock: string,
+    maxLength: number = DEFAULT_MAX_TASK_DESCRIPTION_LENGTH,
+  ): Promise<IProjectTaskSummary | null> {
+    const block = appendedBlock.trim();
+    const safeMaxLength = Math.max(1, Math.trunc(maxLength));
+
+    return this.prisma.$transaction(async (tx) => {
+      const current = await tx.task.findFirst({
+        where: { id: taskId, projectId },
+        select: { id: true, description: true },
+      });
+      if (!current) return null;
+
+      const existing = current.description?.trim() ?? '';
+      const combined =
+        existing.length > 0
+          ? block.length > 0
+            ? `${existing}\n\n${block}`
+            : existing
+          : block;
+      const nextDescription =
+        combined.length > safeMaxLength ? combined.slice(0, safeMaxLength) : combined;
+
+      const updated = await tx.task.update({
+        where: { id: current.id },
+        data: {
+          description: nextDescription,
+          version: { increment: 1 },
+        },
+        select: TASK_SUMMARY_SELECT,
+      });
+
+      return this.toTaskSummary(updated);
+    });
+  }
+
+  /** Загружает полную карточку задачи в формате `TaskDto` для публикации события `task.updated`. */
+  public async findProjectTaskDto(projectId: string, taskId: string): Promise<TaskDto | null> {
+    const row = await this.prisma.task.findFirst({
+      where: { id: taskId, projectId },
+      include: TASK_WITH_ASSIGNEE_INCLUDE,
+    });
+    if (!row) return null;
+
+    const stage = row.stage as Stage;
+    const type = row.type as TaskType;
+    const now = new Date();
+
+    return {
+      id: row.id,
+      title: row.title,
+      description: row.description,
+      type,
+      stage,
+      priority: row.priority as Priority,
+      rank: row.rank,
+      assignee: row.assignee ? { id: row.assignee.id, name: row.assignee.name } : null,
+      authorId: row.authorId,
+      deadline: row.deadline?.toISOString() ?? null,
+      isOverdue: isTaskOverdue({ stage, deadline: row.deadline }, now),
+      version: row.version,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  }
+
+  /**
    * Сохраняет сообщение в кольцевой буфер чата, удаляя просроченные записи
    * и оставляя не более 50 последних сообщений на чат.
    */
@@ -797,6 +962,18 @@ export class TelegramRepository {
     await this.prisma.telegramPendingDraft.deleteMany({
       where: { id: draftId },
     });
+  }
+
+  private toTaskSummary(row: TaskSummaryRow): IProjectTaskSummary {
+    return {
+      id: row.id,
+      projectId: row.projectId,
+      title: row.title,
+      stage: row.stage as Stage,
+      description: row.description,
+      assigneeId: row.assigneeId,
+      updatedAt: row.updatedAt,
+    };
   }
 
   private toChatLinkRecord(row: ChatLinkRow): ITelegramChatLinkRecord {

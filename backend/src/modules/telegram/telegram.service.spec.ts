@@ -1,6 +1,7 @@
 import { TelegramLinkKind } from '@prisma/client';
 
 import {
+  BoardEvent,
   ConvertInboxItemResultDto,
   ConvertInboxItemToTaskDto,
   InboxSource,
@@ -9,6 +10,7 @@ import {
   Stage,
   StorageProvider,
   StudioRole,
+  TaskDto,
   TaskType,
 } from '@hlopushka/shared';
 
@@ -18,6 +20,7 @@ import {
   ErrorCodes,
   NotFoundException,
 } from '@/core/exceptions';
+import { BoardEventBus, IObserver } from '@/core/patterns/observer';
 import type { IStorageFolderMeta } from '@/core/patterns/proxy';
 import type {
   IAiMessageAnalysisInput,
@@ -62,6 +65,7 @@ import {
   ICreateTelegramDraftInput,
   ICreateTelegramLinkCodeInput,
   IProjectMemberTelegramInfo,
+  IProjectTaskSummary,
   IStudioProjectSummary,
   IStudioProjectWithStudio,
   ITelegramBufferedMessageRecord,
@@ -97,6 +101,7 @@ class FakeTelegramRepository {
   public readonly studioRoles = new Map<string, StudioRole>();
   public readonly projects = new Map<string, IStudioProjectWithStudio>();
   public readonly projectMembers = new Map<string, IProjectMemberTelegramInfo[]>();
+  public readonly tasks = new Map<string, IProjectTaskSummary & { version: number }>();
   public readonly buffer: ITelegramBufferedMessageRecord[] = [];
   public readonly drafts = new Map<string, ITelegramPendingDraftRecord>();
   private seq = 0;
@@ -403,6 +408,80 @@ class FakeTelegramRepository {
     projectId: string,
   ): Promise<IProjectMemberTelegramInfo[]> {
     return this.projectMembers.get(projectId) ?? [];
+  }
+
+  public async findProjectTasksForPicker(
+    projectId: string,
+    limit = 40,
+  ): Promise<IProjectTaskSummary[]> {
+    return [...this.tasks.values()]
+      .filter((task) => task.projectId === projectId)
+      .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
+      .slice(0, limit)
+      .sort((a, b) => {
+        const aDone = a.stage === Stage.DONE ? 1 : 0;
+        const bDone = b.stage === Stage.DONE ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        return b.updatedAt.getTime() - a.updatedAt.getTime();
+      });
+  }
+
+  public async findProjectTaskByIdOrPrefix(
+    projectId: string,
+    idOrPrefix: string,
+  ): Promise<IProjectTaskSummary | null> {
+    const normalized = idOrPrefix.trim().toLowerCase();
+    if (normalized.length === 0) return null;
+    const projectTasks = [...this.tasks.values()].filter((task) => task.projectId === projectId);
+    return (
+      projectTasks.find((task) => task.id.toLowerCase() === normalized) ??
+      projectTasks.find((task) => task.id.toLowerCase().startsWith(normalized)) ??
+      null
+    );
+  }
+
+  public async appendDescriptionToTask(
+    projectId: string,
+    taskId: string,
+    appendedBlock: string,
+    maxLength = 10_000,
+  ): Promise<IProjectTaskSummary | null> {
+    const current = this.tasks.get(taskId);
+    if (!current || current.projectId !== projectId) return null;
+    const existing = current.description?.trim() ?? '';
+    const block = appendedBlock.trim();
+    const combined =
+      existing.length > 0 ? (block.length > 0 ? `${existing}\n\n${block}` : existing) : block;
+    const nextDescription = combined.length > maxLength ? combined.slice(0, maxLength) : combined;
+    const updated = {
+      ...current,
+      description: nextDescription,
+      version: current.version + 1,
+      updatedAt: new Date(),
+    };
+    this.tasks.set(taskId, updated);
+    return updated;
+  }
+
+  public async findProjectTaskDto(projectId: string, taskId: string): Promise<TaskDto | null> {
+    const task = this.tasks.get(taskId);
+    if (!task || task.projectId !== projectId) return null;
+    return {
+      id: task.id,
+      title: task.title,
+      description: task.description,
+      type: TaskType.EDITING,
+      stage: task.stage,
+      priority: Priority.MEDIUM,
+      rank: 'a0',
+      assignee: null,
+      authorId: HEAD_ID,
+      deadline: null,
+      isOverdue: false,
+      version: task.version,
+      createdAt: NOW.toISOString(),
+      updatedAt: task.updatedAt.toISOString(),
+    };
   }
 
   public async appendBufferedMessage(input: IAppendBufferedMessageInput): Promise<void> {
@@ -792,9 +871,14 @@ describe('TelegramService', () => {
   let inboxService: FakeInboxService;
   let attachmentsRepo: FakeAttachmentsRepository;
   let storage: FakeStorageService;
+  let boardEvents: BoardEventBus;
+  let publishedBoardEvents: BoardEvent[];
   let service: TelegramService;
 
-  const createService = (config: AppConfig = makeConfig()): TelegramService =>
+  const createService = (
+    config: AppConfig = makeConfig(),
+    events: BoardEventBus | undefined = boardEvents,
+  ): TelegramService =>
     new TelegramService(
       repo as unknown as TelegramRepository,
       telegram,
@@ -804,6 +888,7 @@ describe('TelegramService', () => {
       attachmentsRepo as unknown as AttachmentsRepository,
       storage as unknown as StorageService,
       config,
+      events,
     );
 
   beforeEach(() => {
@@ -815,6 +900,14 @@ describe('TelegramService', () => {
     inboxService = new FakeInboxService();
     attachmentsRepo = new FakeAttachmentsRepository();
     storage = new FakeStorageService();
+    boardEvents = new BoardEventBus();
+    publishedBoardEvents = [];
+    const observer: IObserver<BoardEvent> = {
+      update: async (event: BoardEvent): Promise<void> => {
+        publishedBoardEvents.push(event);
+      },
+    };
+    boardEvents.subscribe(observer);
     service = createService();
     service.setPrivateBatchDebounceMs(0);
   });
@@ -1885,6 +1978,411 @@ describe('TelegramService', () => {
       expect(telegram.sentMessages).toHaveLength(5);
       expect(telegram.editedMessages.at(-1)?.text).toContain('Уведомлено участников: 0');
     });
+
+    describe('дополнение существующей задачи (tpick / tpage / ts / ta / tan)', () => {
+      const makeUuid = (n: number): string =>
+        `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`;
+
+      const seedTask = (
+        id: string,
+        overrides: Partial<IProjectTaskSummary & { version: number }> = {},
+      ): IProjectTaskSummary & { version: number } => {
+        const task: IProjectTaskSummary & { version: number } = {
+          id,
+          projectId: PROJECT_1,
+          title: `Задача ${id.slice(0, 8)}`,
+          stage: Stage.IN_PROGRESS,
+          description: null,
+          assigneeId: null,
+          updatedAt: new Date('2026-12-16T12:00:00.000Z'),
+          version: 1,
+          ...overrides,
+        };
+        repo.tasks.set(id, task);
+        return task;
+      };
+
+      it('показывает кнопку «📎 В существующую задачу» на карточке черновика для HEAD и MEMBER', async () => {
+        // HEAD
+        await service.handleUpdate({
+          update_id: 200,
+          message: {
+            message_id: 400,
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            chat: { id: GROUP_CHAT_ID, type: 'supergroup' },
+            text: '/add Правки по титрам',
+          },
+        });
+        const headDraft = [...repo.drafts.values()][0]!;
+        const headButtons =
+          telegram.sentMessages[0]?.replyMarkup?.inline_keyboard.flat() ?? [];
+        expect(headButtons).toContainEqual({
+          text: '📎 В существующую задачу',
+          callback_data: `tg:tpick:${headDraft.id}`,
+        });
+
+        // MEMBER
+        await service.handleUpdate({
+          update_id: 201,
+          message: {
+            message_id: 401,
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            chat: { id: GROUP_CHAT_ID, type: 'supergroup' },
+            text: '/add Правки по звуку',
+          },
+        });
+        const memberDraft = [...repo.drafts.values()][1]!;
+        const memberButtons =
+          telegram.sentMessages[1]?.replyMarkup?.inline_keyboard.flat() ?? [];
+        expect(memberButtons).toContainEqual({
+          text: '📎 В существующую задачу',
+          callback_data: `tg:tpick:${memberDraft.id}`,
+        });
+      });
+
+      it('tg:tpick и tg:tpage поддерживают пагинацию по 8 задач, порядок этапов, пустой список и RBAC для MEMBER', async () => {
+        const uuidDraftId = '55555555-5555-4555-8555-555555555555';
+        const seeded = await seedDraft({ files: [] });
+        const draftRecord = repo.drafts.get(seeded)!;
+        repo.drafts.delete(seeded);
+        repo.drafts.set(uuidDraftId, { ...draftRecord, id: uuidDraftId });
+
+        // 1. Пустой список задач -> уведомление в callback_query без редактирования карточки.
+        await service.handleUpdate({
+          update_id: 210,
+          callback_query: {
+            id: 'cb-tpick-empty',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 500, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:tpick:${uuidDraftId}`,
+          },
+        });
+        expect(telegram.callbackAnswers[0]).toEqual({
+          id: 'cb-tpick-empty',
+          text: 'В этом проекте пока нет задач',
+        });
+        expect(telegram.editedMessages).toHaveLength(0);
+
+        // 2. Создаём 10 задач (включая более свежую DONE — она должна быть в конце).
+        seedTask(makeUuid(100), {
+          title: 'Завершённая свежая задача',
+          stage: Stage.DONE,
+          updatedAt: new Date('2026-12-17T23:59:00.000Z'),
+        });
+        for (let i = 1; i <= 9; i += 1) {
+          seedTask(makeUuid(i), {
+            title: `Активная задача #${i}`,
+            stage: i % 3 === 0 ? Stage.REVISIONS : i % 2 === 0 ? Stage.IN_PROGRESS : Stage.TODO,
+            updatedAt: new Date(`2026-12-16T10:${String(i).padStart(2, '0')}:00.000Z`),
+          });
+        }
+
+        // Страница 0 (8 задач + навигация + нижняя строка).
+        await service.handleUpdate({
+          update_id: 211,
+          callback_query: {
+            id: 'cb-tpick-page0',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 500, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:tpick:${uuidDraftId}`,
+          },
+        });
+
+        const page0Markup = telegram.editedMessages[0]?.replyMarkup?.inline_keyboard ?? [];
+        const page0Buttons = page0Markup.flat();
+        for (const btn of page0Buttons) {
+          expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+        }
+        // На странице 0 ровно 8 задач (активные #9..#2), без DONE.
+        const page0TaskBtns = page0Buttons.filter((btn) => btn.callback_data.startsWith('tg:ts:'));
+        expect(page0TaskBtns).toHaveLength(8);
+        expect(page0TaskBtns[0]?.text).toContain('Активная задача #9');
+        expect(page0TaskBtns[0]?.text).toContain('🟠');
+        expect(page0Buttons.map((b) => b.callback_data)).toContain(`tg:tpage:${uuidDraftId}:1`);
+        expect(page0Buttons.map((b) => b.callback_data)).toContain(`tg:pick:${uuidDraftId}`);
+        expect(page0Buttons.map((b) => b.callback_data)).toContain(`tg:back:${uuidDraftId}`);
+
+        // Страница 1 (оставшиеся 2 задачи: активная #1 и DONE).
+        await service.handleUpdate({
+          update_id: 212,
+          callback_query: {
+            id: 'cb-tpage-1',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 500, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:tpage:${uuidDraftId}:1`,
+          },
+        });
+
+        const page1Buttons =
+          telegram.editedMessages[1]?.replyMarkup?.inline_keyboard.flat() ?? [];
+        const page1TaskBtns = page1Buttons.filter((btn) => btn.callback_data.startsWith('tg:ts:'));
+        expect(page1TaskBtns).toHaveLength(2);
+        expect(page1TaskBtns[0]?.text).toContain('Активная задача #1');
+        expect(page1TaskBtns[1]?.text).toContain('🟢');
+        expect(page1TaskBtns[1]?.text).toContain('Завершённая свежая задача');
+        expect(page1Buttons.map((b) => b.callback_data)).toContain(`tg:tpage:${uuidDraftId}:0`);
+
+        // 3. RBAC: MEMBER без доступа к PROJECT_2 перенаправляется к выбору доступных проектов.
+        const forbiddenDraftId = await seedDraft({ suggestedProjectId: PROJECT_2, files: [] });
+        seedTask(makeUuid(200), { projectId: PROJECT_2, title: 'Секретная задача' });
+
+        await service.handleUpdate({
+          update_id: 213,
+          callback_query: {
+            id: 'cb-tpick-rbac',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 501, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:tpick:${forbiddenDraftId}`,
+          },
+        });
+
+        expect(telegram.editedMessages[2]?.text).toContain('Выберите проект');
+        const rbacPickerCallbacks =
+          telegram.editedMessages[2]?.replyMarkup?.inline_keyboard
+            .flat()
+            .map((btn) => btn.callback_data) ?? [];
+        expect(rbacPickerCallbacks).toContain(`tg:p:${forbiddenDraftId}:${PROJECT_1.slice(0, 8)}`);
+        expect(rbacPickerCallbacks).not.toContain(
+          `tg:p:${forbiddenDraftId}:${PROJECT_2.slice(0, 8)}`,
+        );
+      });
+
+      it('tg:ts показывает карточку подтверждения и соблюдает лимит callback_data <= 64 байт', async () => {
+        const uuidDraftId = '66666666-6666-4666-8666-666666666666';
+        const seeded = await seedDraft({
+          rawText: 'Клиент: проверьте референс https://drive.google.com/drive/folders/abc123',
+        });
+        const draftRecord = repo.drafts.get(seeded)!;
+        repo.drafts.delete(seeded);
+        repo.drafts.set(uuidDraftId, { ...draftRecord, id: uuidDraftId });
+
+        const taskId = makeUuid(42);
+        seedTask(taskId, {
+          title: 'Цветокоррекция финала',
+          stage: Stage.REVISIONS,
+        });
+
+        await service.handleUpdate({
+          update_id: 220,
+          callback_query: {
+            id: 'cb-ts-1',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 510, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:ts:${uuidDraftId}:${taskId.slice(0, 8)}`,
+          },
+        });
+
+        const confirmMsg = telegram.editedMessages[0];
+        expect(confirmMsg?.text).toContain('📎 Добавить в задачу');
+        expect(confirmMsg?.text).toContain('Цветокоррекция финала');
+        expect(confirmMsg?.text).toContain('Правки');
+        expect(confirmMsg?.text).toContain('Артленд тизер');
+        expect(confirmMsg?.text).toContain('📎 Файлов: 1');
+        expect(confirmMsg?.text).toContain('🔗 Ссылок: 1');
+
+        const buttons = confirmMsg?.replyMarkup?.inline_keyboard.flat() ?? [];
+        const short8 = taskId.slice(0, 8);
+        for (const btn of buttons) {
+          expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+        }
+        expect(buttons.map((b) => b.callback_data)).toEqual([
+          `tg:ta:${uuidDraftId}:${short8}`,
+          `tg:tan:${uuidDraftId}:${short8}`,
+          `tg:tpick:${uuidDraftId}`,
+          `tg:cancel:${uuidDraftId}`,
+        ]);
+      });
+
+      it('tg:ta дописывает описание, загружает файлы в Задачи/Telegram, прикрепляет ссылки к taskId, шлёт task.updated и защищает от двойного клика', async () => {
+        const taskId = makeUuid(55);
+        seedTask(taskId, {
+          title: 'Монтаж тизера',
+          description: 'Исходное ТЗ по монтажу',
+          stage: Stage.IN_PROGRESS,
+        });
+
+        const driveUrl = 'https://drive.google.com/file/d/xyz987/view';
+        const draftId = await seedDraft({
+          summary: 'Увеличить кегль финального титра',
+          rawText: `Клиент: правки здесь ${driveUrl}`,
+          sender: 'Клиент',
+        });
+        telegram.filePayloads.set('tg-file-42', Buffer.from('png-binary-content'));
+
+        await service.handleUpdate({
+          update_id: 230,
+          callback_query: {
+            id: 'cb-ta-1',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 520, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:ta:${draftId}:${taskId.slice(0, 8)}`,
+          },
+        });
+
+        // Черновик удалён, InboxItem не создавался.
+        expect(repo.drafts.has(draftId)).toBe(false);
+        expect(inboxRepo.createdItems).toHaveLength(0);
+
+        // Описание задачи дополнено с сохранением исходного текста.
+        const updatedTask = repo.tasks.get(taskId);
+        expect(updatedTask?.description).toContain('Исходное ТЗ по монтажу');
+        expect(updatedTask?.description).toContain('--- Дополнение из Telegram (');
+        expect(updatedTask?.description).toContain('Клиент) ---');
+        expect(updatedTask?.description).toContain('Увеличить кегль финального титра');
+        expect(updatedTask?.description).toContain(driveUrl);
+
+        // Файл загружен в Задачи / Telegram и привязан напрямую к taskId (inboxItemId === null).
+        expect(storage.provider.ensuredFolders).toHaveLength(1);
+        expect(storage.provider.ensuredFolders[0]?.subfolder).toBe('Задачи');
+        expect(storage.provider.ensuredFolders[0]?.subfolderSegments).toEqual(['Telegram']);
+        expect(attachmentsRepo.created).toHaveLength(2);
+        expect(attachmentsRepo.created[0]).toMatchObject({
+          projectId: PROJECT_1,
+          taskId,
+          inboxItemId: null,
+          name: 'reference.png',
+          uploadedById: MEMBER_ID,
+        });
+        expect(attachmentsRepo.created[1]).toMatchObject({
+          projectId: PROJECT_1,
+          taskId,
+          inboxItemId: null,
+          provider: StorageProvider.EXTERNAL_LINK,
+          name: 'Google Диск',
+          webViewLink: driveUrl,
+          uploadedById: MEMBER_ID,
+        });
+
+        // Прогресс-индикатор и финальная карточка.
+        expect(telegram.callbackAnswers).toEqual([
+          { id: 'cb-ta-1', text: '⏳ Загружаю файлы в задачу…' },
+        ]);
+        expect(telegram.editedMessages).toHaveLength(2);
+        expect(telegram.editedMessages[1]?.text).toContain('✅ Добавлено в задачу «Монтаж тизера»');
+        expect(telegram.editedMessages[1]?.text).toContain('📎 Загружено файлов: 1');
+        expect(telegram.editedMessages[1]?.text).toContain('🔗 Прикреплено ссылок: 1');
+        expect(telegram.editedMessages[1]?.text).toContain(`/projects/${PROJECT_1}/board`);
+
+        // Опубликовано realtime-событие task.updated в BoardEventBus.
+        expect(publishedBoardEvents).toHaveLength(1);
+        expect(publishedBoardEvents[0]).toMatchObject({
+          type: 'task.updated',
+          projectId: PROJECT_1,
+          actorId: MEMBER_ID,
+          payload: expect.objectContaining({
+            id: taskId,
+            version: 2,
+          }),
+        });
+
+        // Проверка защиты от двойного клика (гонка claimDraftById).
+        const raceDraftId = await seedDraft({ files: [] });
+        const foundRaceDraft = await repo.findDraftById(raceDraftId);
+        jest.spyOn(repo, 'findDraftById').mockResolvedValue(foundRaceDraft);
+        const appendSpy = jest.spyOn(repo, 'appendDescriptionToTask');
+
+        await Promise.all([
+          service.handleUpdate({
+            update_id: 231,
+            callback_query: {
+              id: 'cb-ta-race-1',
+              from: { id: HEAD_TG_ID, first_name: 'Аня' },
+              message: { message_id: 521, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+              data: `tg:ta:${raceDraftId}:${taskId.slice(0, 8)}`,
+            },
+          }),
+          service.handleUpdate({
+            update_id: 232,
+            callback_query: {
+              id: 'cb-ta-race-2',
+              from: { id: HEAD_TG_ID, first_name: 'Аня' },
+              message: { message_id: 521, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+              data: `tg:ta:${raceDraftId}:${taskId.slice(0, 8)}`,
+            },
+          }),
+        ]);
+
+        expect(appendSpy).toHaveBeenCalledTimes(1);
+        expect(telegram.callbackAnswers.map((a) => a.text)).toContain('Черновик уже обработан');
+      });
+
+      it('tg:ta соблюдает ограничение описания 10 000 символов и RBAC для MEMBER', async () => {
+        const taskId = makeUuid(66);
+        seedTask(taskId, {
+          title: 'Большое описание',
+          description: 'A'.repeat(9_950),
+        });
+
+        const draftId = await seedDraft({
+          summary: 'B'.repeat(200),
+          rawText: null,
+          files: [],
+        });
+
+        await service.handleUpdate({
+          update_id: 240,
+          callback_query: {
+            id: 'cb-ta-cap',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 530, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:ta:${draftId}:${taskId.slice(0, 8)}`,
+          },
+        });
+
+        expect(repo.tasks.get(taskId)?.description?.length).toBe(10_000);
+
+        // MEMBER не может дописывать в задачу недоступного PROJECT_2.
+        const forbiddenTaskId = makeUuid(67);
+        seedTask(forbiddenTaskId, { projectId: PROJECT_2, title: 'Чужая задача' });
+        const forbiddenDraft = await seedDraft({ suggestedProjectId: PROJECT_2, files: [] });
+
+        await service.handleUpdate({
+          update_id: 241,
+          callback_query: {
+            id: 'cb-ta-rbac',
+            from: { id: MEMBER_TG_ID, first_name: 'Боря' },
+            message: { message_id: 531, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:ta:${forbiddenDraft}:${forbiddenTaskId.slice(0, 8)}`,
+          },
+        });
+
+        expect(repo.drafts.has(forbiddenDraft)).toBe(true);
+        expect(repo.tasks.get(forbiddenTaskId)?.description).toBeNull();
+        expect(telegram.callbackAnswers.at(-1)?.text).toContain('нет доступа к выбранному проекту');
+      });
+
+      it('tg:tan асинхронно уведомляет участников проекта о дополнении задачи', async () => {
+        const taskId = makeUuid(77);
+        seedTask(taskId, { title: 'Озвучка финала', stage: Stage.TODO });
+        const draftId = await seedDraft({
+          rawText: 'Клиент: проверьте https://frame.io/presentations/123',
+          sender: 'Клиент Иван',
+        });
+        telegram.filePayloads.set('tg-file-42', Buffer.from('audio-ref'));
+
+        await service.handleUpdate({
+          update_id: 250,
+          callback_query: {
+            id: 'cb-tan-1',
+            from: { id: HEAD_TG_ID, first_name: 'Аня' },
+            message: { message_id: 540, chat: { id: GROUP_CHAT_ID, type: 'supergroup' } },
+            data: `tg:tan:${draftId}:${taskId.slice(0, 8)}`,
+          },
+        });
+
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+        expect(telegram.sentMessages).toHaveLength(1);
+        expect(telegram.sentMessages[0]?.chatId).toBe(BigInt(MEMBER_TG_ID));
+        expect(telegram.sentMessages[0]?.text).toContain('📎 Дополнение к задаче «Озвучка финала»');
+        expect(telegram.sentMessages[0]?.text).toContain('Артленд тизер');
+        expect(telegram.sentMessages[0]?.text).toContain('Клиент Иван');
+        expect(telegram.sentMessages[0]?.text).toContain('📎 Файлов: 1');
+        expect(telegram.sentMessages[0]?.text).toContain('🔗 Ссылок: 1');
+        expect(telegram.sentMessages[0]?.text).toContain(`/projects/${PROJECT_1}/board`);
+        expect(telegram.editedMessages.at(-1)?.text).toContain('🔔 Уведомлено участников: 1');
+      });
+    });
   });
 
   describe('TelegramRepository (Prisma-транзакции и RBAC)', () => {
@@ -2036,6 +2534,93 @@ describe('TelegramService', () => {
             kind: TelegramLinkKind.USER,
             consumedAt: null,
           },
+        }),
+      );
+    });
+
+    it('сортирует задачи в findProjectTasksForPicker (активные выше DONE), ищет по префиксу и обрезает описание до 10 000 символов в appendDescriptionToTask', async () => {
+      const doneNewer = {
+        id: 'aaaaaaaa-1111-4111-8111-111111111111',
+        projectId: PROJECT_1,
+        title: 'Готовая новая',
+        stage: Stage.DONE,
+        description: null,
+        assigneeId: null,
+        updatedAt: new Date('2026-12-17T15:00:00.000Z'),
+      };
+      const activeOlder = {
+        id: 'bbbbbbbb-2222-4222-8222-222222222222',
+        projectId: PROJECT_1,
+        title: 'В работе',
+        stage: Stage.IN_PROGRESS,
+        description: 'X'.repeat(9_990),
+        assigneeId: null,
+        updatedAt: new Date('2026-12-16T10:00:00.000Z'),
+      };
+      const activeNewer = {
+        id: 'cccccccc-3333-4333-8333-333333333333',
+        projectId: PROJECT_1,
+        title: 'На правках',
+        stage: Stage.REVISIONS,
+        description: null,
+        assigneeId: null,
+        updatedAt: new Date('2026-12-17T12:00:00.000Z'),
+      };
+
+      const findManyTasks = jest
+        .fn()
+        .mockResolvedValue([doneNewer, activeNewer, activeOlder]);
+      const txTaskUpdate = jest.fn().mockImplementation(async ({ data }: { data: { description: string } }) => ({
+        ...activeOlder,
+        description: data.description,
+      }));
+      const tx = {
+        task: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: activeOlder.id,
+            description: activeOlder.description,
+          }),
+          update: txTaskUpdate,
+        },
+      };
+      const prismaMock = {
+        task: {
+          findMany: findManyTasks,
+          findFirst: jest.fn().mockResolvedValue(activeNewer),
+        },
+        $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+      } as unknown as PrismaService;
+
+      const repository = new TelegramRepository(prismaMock);
+
+      const pickerList = await repository.findProjectTasksForPicker(PROJECT_1);
+      expect(pickerList.map((t) => t.id)).toEqual([
+        activeNewer.id,
+        activeOlder.id,
+        doneNewer.id,
+      ]);
+
+      const foundByPrefix = await repository.findProjectTaskByIdOrPrefix(PROJECT_1, 'BBBBBBBB');
+      expect(foundByPrefix?.id).toBe(activeOlder.id);
+
+      const foundByExact = await repository.findProjectTaskByIdOrPrefix(PROJECT_1, activeNewer.id);
+      expect(foundByExact?.id).toBe(activeNewer.id);
+
+      const invalidPrefix = await repository.findProjectTaskByIdOrPrefix(PROJECT_1, 'not-hex!');
+      expect(invalidPrefix).toBeNull();
+
+      const appended = await repository.appendDescriptionToTask(
+        PROJECT_1,
+        activeOlder.id,
+        'Y'.repeat(50),
+      );
+      expect(appended?.description?.length).toBe(10_000);
+      expect(txTaskUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: activeOlder.id },
+          data: expect.objectContaining({
+            version: { increment: 1 },
+          }),
         }),
       );
     });
