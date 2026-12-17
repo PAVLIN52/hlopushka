@@ -1,11 +1,12 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
-import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { TelegramLinkKind } from '@prisma/client';
 
 import {
   InboxSource,
   InboxStatus,
+  Stage,
   StorageProvider,
   StudioRole,
   StudioTelegramStatusDto,
@@ -20,6 +21,7 @@ import {
   ErrorCodes,
   NotFoundException,
 } from '@/core/exceptions';
+import { BoardEventBus } from '@/core/patterns/observer';
 import { AppLogger } from '@/core/patterns/singleton';
 import type {
   IAiMediaPart,
@@ -49,6 +51,7 @@ import { IResolvedStorageProvider, StorageService } from '@/modules/storage/stor
 
 import {
   IProjectMemberTelegramInfo,
+  IProjectTaskSummary,
   IStudioProjectSummary,
   ITelegramPendingDraftRecord,
   IUserTelegramProfile,
@@ -61,11 +64,14 @@ const BUFFER_TTL_MS = 24 * 60 * 60 * 1000;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BUFFER_FETCH_COUNT = 20;
 const MAX_PICKER_PROJECTS = 20;
+const MAX_PICKER_TASKS = 40;
+const TASKS_PER_PICKER_PAGE = 8;
 const DEFAULT_PRIVATE_BATCH_DEBOUNCE_MS = 1500;
 const MAX_PRIVATE_BATCH_MESSAGES = 20;
 const POLLING_TIMEOUT_SECONDS = 25;
 const POLLING_ERROR_BACKOFF_MS = 3000;
 const TELEGRAM_SUBFOLDER = 'Telegram';
+const TASKS_STORAGE_SUBFOLDER = 'Задачи';
 const DEFAULT_MIME_TYPE = 'application/octet-stream';
 const EXTERNAL_LINK_MIME_TYPE = 'text/uri-list';
 const MAX_FILE_NAME_LENGTH = 255;
@@ -104,6 +110,25 @@ const TASK_TYPE_LABELS: Readonly<Record<TaskType, string>> = {
   [TaskType.GRAPHICS]: 'Графика',
   [TaskType.OTHER]: 'Другое',
 };
+
+const STAGE_ICONS: Readonly<Record<Stage, string>> = {
+  [Stage.TODO]: '⚪',
+  [Stage.IN_PROGRESS]: '🔵',
+  [Stage.REVISIONS]: '🟠',
+  [Stage.DONE]: '🟢',
+};
+
+const STAGE_LABELS: Readonly<Record<Stage, string>> = {
+  [Stage.TODO]: 'К выполнению',
+  [Stage.IN_PROGRESS]: 'В работе',
+  [Stage.REVISIONS]: 'Правки',
+  [Stage.DONE]: 'Готово',
+};
+
+/** Цель привязки вложений и ссылок, переносимых из черновика Telegram. */
+type DraftAttachmentTarget =
+  | { readonly kind: 'inbox'; readonly inboxItemId: string }
+  | { readonly kind: 'task'; readonly taskId: string };
 
 /** Разобранная бот-команда из текста сообщения Telegram. */
 interface IParsedBotCommand {
@@ -319,6 +344,51 @@ function formatDeadlineDate(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** Форматирует дату в формате `DD.MM.YYYY` (UTC) для блока дополнения задачи из Telegram. */
+function formatDateDdMmYyyy(date: Date): string {
+  const day = String(date.getUTCDate()).padStart(2, '0');
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const year = date.getUTCFullYear();
+  return `${day}.${month}.${year}`;
+}
+
+/** Извлекает содержательный текст черновика для дописывания в описание существующей задачи. */
+function extractDraftAppendBody(draft: ITelegramPendingDraftRecord): string | null {
+  const summary = draft.summary?.trim() ?? '';
+  const rawText = draft.rawText?.trim() ?? '';
+  const title = draft.title.trim();
+
+  if (summary.length > 0 && rawText.length > 0) {
+    if (
+      summary.toLowerCase() === rawText.toLowerCase() ||
+      rawText.toLowerCase().includes(summary.toLowerCase())
+    ) {
+      return rawText;
+    }
+    return `${summary}\n\n${rawText}`;
+  }
+  if (summary.length > 0) return summary;
+  if (rawText.length > 0) return rawText;
+  if (title.length > 0 && (draft.files.length === 0 || title !== 'Материал из Telegram')) {
+    return title;
+  }
+  return null;
+}
+
+/** Формирует аккуратный блок дополнения задачи из Telegram с датой и отправителем. */
+function buildTaskAppendNoteBlock(
+  draft: ITelegramPendingDraftRecord,
+  now: Date = new Date(),
+): string | null {
+  const body = extractDraftAppendBody(draft);
+  if (!body) return null;
+
+  const dateLabel = formatDateDdMmYyyy(now);
+  const sender = draft.sender?.trim();
+  const meta = sender ? `${dateLabel}, ${sender}` : dateLabel;
+  return `--- Дополнение из Telegram (${meta}) ---\n${body}`;
+}
+
 /** Пауза с немедленным прерыванием по `AbortSignal` (без утечки таймеров, принцип IV). */
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
@@ -444,6 +514,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     private readonly attachmentsRepo: AttachmentsRepository,
     private readonly storage: StorageService,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
+    @Optional() private readonly boardEvents?: BoardEventBus,
   ) {
     this.privateBatchDebounceMs = this.telegram.isConfigured()
       ? DEFAULT_PRIVATE_BATCH_DEBOUNCE_MS
@@ -1339,6 +1410,11 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     const chatId = callbackQuery.message ? BigInt(callbackQuery.message.chat.id) : draft.chatId;
     const messageId = callbackQuery.message?.message_id;
 
+    if (action === 'noop') {
+      await this.telegram.answerCallbackQuery(callbackQuery.id);
+      return;
+    }
+
     if (action === 'cancel') {
       await this.handleCancelCallback(callbackQuery.id, draft, caller, role, chatId, messageId);
       return;
@@ -1348,6 +1424,59 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       await this.handlePickProjectCallback(
         callbackQuery.id,
         draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+      );
+      return;
+    }
+
+    if (action === 'tpick') {
+      await this.handlePickTaskCallback(
+        callbackQuery.id,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        '0',
+      );
+      return;
+    }
+
+    if (action === 'tpage') {
+      await this.handlePickTaskCallback(
+        callbackQuery.id,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        extra,
+      );
+      return;
+    }
+
+    if (action === 'ts') {
+      await this.handleSelectTaskCallback(
+        callbackQuery.id,
+        draft,
+        extra,
+        caller,
+        role,
+        chatId,
+        messageId,
+      );
+      return;
+    }
+
+    if (action === 'ta' || action === 'tan') {
+      await this.handleAppendToTaskCallback(
+        callbackQuery.id,
+        action,
+        draft,
+        extra,
         caller,
         role,
         chatId,
@@ -1622,36 +1751,16 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       project.studioName,
       project.id,
       project.title,
-      inboxItem.id,
+      { kind: 'inbox', inboxItemId: inboxItem.id },
       caller.id,
     );
 
-    const extractedUrls = extractUrlsFromText(draft.rawText ?? '');
-    let attachedLinksCount = 0;
-    for (const link of extractedUrls) {
-      try {
-        await this.attachmentsRepo.create({
-          projectId: project.id,
-          inboxItemId: inboxItem.id,
-          taskId: null,
-          provider: StorageProvider.EXTERNAL_LINK,
-          providerFileId: randomUUID(),
-          name: link.name,
-          mimeType: EXTERNAL_LINK_MIME_TYPE,
-          sizeBytes: 0n,
-          webViewLink: link.url,
-          uploadedById: caller.id,
-        });
-        attachedLinksCount += 1;
-      } catch (error: unknown) {
-        this.logger.warn(
-          `Не удалось прикрепить внешнюю ссылку ${link.url} к материалу ${inboxItem.id}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-          LOG_CONTEXT,
-        );
-      }
-    }
+    const attachedLinksCount = await this.attachDraftExternalLinks(
+      project.id,
+      { kind: 'inbox', inboxItemId: inboxItem.id },
+      draft.rawText ?? '',
+      caller.id,
+    );
 
     if (createsTask) {
       const description =
@@ -1718,9 +1827,353 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Показывает постраничный inline-список задач выбранного проекта для дополнения. */
+  private async handlePickTaskCallback(
+    callbackQueryId: string,
+    draft: ITelegramPendingDraftRecord,
+    caller: IUserTelegramProfile,
+    role: StudioRole,
+    chatId: bigint,
+    messageId: number | undefined,
+    rawPage?: string,
+  ): Promise<void> {
+    const accessibleProjects = await this.repo.findAccessibleStudioProjects(
+      draft.studioId,
+      caller.id,
+      role,
+    );
+    const project = draft.suggestedProjectId
+      ? (accessibleProjects.find((item) => item.id === draft.suggestedProjectId) ?? null)
+      : null;
+
+    if (!project) {
+      await this.handlePickProjectCallback(
+        callbackQueryId,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        'Сначала выберите доступный проект',
+      );
+      return;
+    }
+
+    const tasks = await this.repo.findProjectTasksForPicker(project.id, MAX_PICKER_TASKS);
+    if (tasks.length === 0) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'В этом проекте пока нет задач');
+      return;
+    }
+
+    const totalPages = Math.max(1, Math.ceil(tasks.length / TASKS_PER_PICKER_PAGE));
+    const parsedPage = rawPage !== undefined ? Number.parseInt(rawPage, 10) : 0;
+    const page = Number.isFinite(parsedPage)
+      ? Math.min(Math.max(parsedPage, 0), totalPages - 1)
+      : 0;
+    const pageTasks = tasks.slice(
+      page * TASKS_PER_PICKER_PAGE,
+      (page + 1) * TASKS_PER_PICKER_PAGE,
+    );
+
+    const pageSuffix = totalPages > 1 ? ` (стр. ${page + 1}/${totalPages})` : '';
+    if (messageId !== undefined) {
+      await this.telegram.editMessageText({
+        chatId,
+        messageId,
+        text: `📎 Выберите задачу в проекте «${project.title}»${pageSuffix}:`,
+        replyMarkup: this.buildTaskPickerKeyboard(draft, pageTasks, page, totalPages),
+      });
+    }
+    await this.telegram.answerCallbackQuery(callbackQueryId);
+  }
+
+  /** Показывает карточку подтверждения перед дополнением выбранной существующей задачи. */
+  private async handleSelectTaskCallback(
+    callbackQueryId: string,
+    draft: ITelegramPendingDraftRecord,
+    taskIdOrPrefix: string | undefined,
+    caller: IUserTelegramProfile,
+    role: StudioRole,
+    chatId: bigint,
+    messageId: number | undefined,
+  ): Promise<void> {
+    if (!taskIdOrPrefix) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Задача не указана');
+      return;
+    }
+
+    const accessibleProjects = await this.repo.findAccessibleStudioProjects(
+      draft.studioId,
+      caller.id,
+      role,
+    );
+    const project = draft.suggestedProjectId
+      ? (accessibleProjects.find((item) => item.id === draft.suggestedProjectId) ?? null)
+      : null;
+
+    if (!project) {
+      await this.handlePickProjectCallback(
+        callbackQueryId,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        'Сначала выберите доступный проект',
+      );
+      return;
+    }
+
+    const task = await this.repo.findProjectTaskByIdOrPrefix(project.id, taskIdOrPrefix);
+    if (!task) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Задача не найдена');
+      return;
+    }
+
+    if (messageId !== undefined) {
+      await this.telegram.editMessageText({
+        chatId,
+        messageId,
+        text: this.formatAppendTaskConfirmCard(draft, project.title, task),
+        replyMarkup: this.buildAppendTaskConfirmKeyboard(draft, task),
+      });
+    }
+    await this.telegram.answerCallbackQuery(callbackQueryId);
+  }
+
   /**
-   * Скачивает прикреплённые файлы из Telegram и загружает их в папку `Telegram` проекта
-   * через активный `IStorageProvider`. Ошибка на отдельном файле логируется и не срывает сохранение.
+   * Дополняет существующую задачу проекта из черновика Telegram:
+   * проверяет доступ к проекту, атомарно забирает черновик, дописывает описание,
+   * перекладывает файлы в `Задачи/Telegram`, прикрепляет внешние ссылки, публикует `task.updated`
+   * и при `tan` асинхронно уведомляет участников проекта.
+   */
+  private async handleAppendToTaskCallback(
+    callbackQueryId: string,
+    action: 'ta' | 'tan',
+    draft: ITelegramPendingDraftRecord,
+    taskIdOrPrefix: string | undefined,
+    caller: IUserTelegramProfile,
+    role: StudioRole,
+    chatId: bigint,
+    messageId: number | undefined,
+  ): Promise<void> {
+    const sendsNotification = action === 'tan';
+
+    if (!taskIdOrPrefix) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Задача не указана');
+      return;
+    }
+
+    if (!draft.suggestedProjectId) {
+      await this.handlePickProjectCallback(
+        callbackQueryId,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        'Сначала выберите проект',
+      );
+      return;
+    }
+
+    const project = await this.repo.findStudioProjectWithStudio(
+      draft.studioId,
+      draft.suggestedProjectId,
+    );
+    if (!project) {
+      await this.handlePickProjectCallback(
+        callbackQueryId,
+        draft,
+        caller,
+        role,
+        chatId,
+        messageId,
+        'Проект не найден, выберите другой',
+      );
+      return;
+    }
+
+    if (role !== StudioRole.HEAD) {
+      const accessibleProjects = await this.repo.findAccessibleStudioProjects(
+        draft.studioId,
+        caller.id,
+        role,
+      );
+      if (!accessibleProjects.some((item) => item.id === project.id)) {
+        await this.telegram.answerCallbackQuery(
+          callbackQueryId,
+          'У вас нет доступа к выбранному проекту',
+        );
+        return;
+      }
+    }
+
+    const task = await this.repo.findProjectTaskByIdOrPrefix(project.id, taskIdOrPrefix);
+    if (!task) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Задача не найдена');
+      return;
+    }
+
+    const claimed = await this.repo.claimDraftById(draft.id);
+    if (!claimed) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Черновик уже обработан');
+      return;
+    }
+
+    let callbackAnswered = false;
+    if (draft.files.length > 0) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, '⏳ Загружаю файлы в задачу…');
+      callbackAnswered = true;
+      if (messageId !== undefined) {
+        await this.telegram.editMessageText({
+          chatId,
+          messageId,
+          text: `⏳ Добавляем материалы и загружаем файлы в задачу «${task.title}» (${draft.files.length})…`,
+        });
+      }
+    }
+
+    const noteBlock = buildTaskAppendNoteBlock(draft);
+    let descriptionUpdated = false;
+    if (noteBlock !== null) {
+      const updatedTask = await this.repo.appendDescriptionToTask(project.id, task.id, noteBlock);
+      descriptionUpdated = updatedTask !== null;
+    }
+
+    const target: DraftAttachmentTarget = { kind: 'task', taskId: task.id };
+    const uploadStats = await this.transferDraftFilesToStorage(
+      draft.files,
+      project.studioId,
+      project.studioName,
+      project.id,
+      project.title,
+      target,
+      caller.id,
+    );
+
+    const attachedLinksCount = await this.attachDraftExternalLinks(
+      project.id,
+      target,
+      draft.rawText ?? '',
+      caller.id,
+    );
+
+    if (this.boardEvents) {
+      try {
+        const taskDto = await this.repo.findProjectTaskDto(project.id, task.id);
+        if (taskDto) {
+          await this.boardEvents.notify({
+            type: 'task.updated',
+            projectId: project.id,
+            actorId: caller.id,
+            occurredAt: new Date().toISOString(),
+            payload: taskDto,
+          });
+        }
+      } catch (error: unknown) {
+        this.logger.warn(
+          `Не удалось опубликовать событие task.updated для задачи ${task.id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          LOG_CONTEXT,
+        );
+      }
+    }
+
+    const origin = this.config.frontendOrigin.replace(/\/+$/, '');
+    const boardUrl = `${origin}/projects/${project.id}/board`;
+
+    let notifiedCount = 0;
+    if (sendsNotification) {
+      notifiedCount = await this.notifyProjectMembersTaskAppend(
+        project.id,
+        project.title,
+        task,
+        draft,
+        caller,
+        uploadStats.uploadedCount,
+        attachedLinksCount,
+        boardUrl,
+      );
+    }
+
+    const lines = [
+      `✅ Добавлено в задачу «${task.title}»`,
+      `📁 Проект: ${project.title}`,
+    ];
+    if (descriptionUpdated) {
+      lines.push('📝 Описание дополнено');
+    }
+    if (uploadStats.uploadedCount > 0) {
+      lines.push(`📎 Загружено файлов: ${uploadStats.uploadedCount}`);
+    }
+    if (uploadStats.failedCount > 0) {
+      lines.push(`⚠️ Не удалось загрузить файлов: ${uploadStats.failedCount}`);
+    }
+    if (attachedLinksCount > 0) {
+      lines.push(`🔗 Прикреплено ссылок: ${attachedLinksCount}`);
+    }
+    if (sendsNotification) {
+      lines.push(`🔔 Уведомлено участников: ${notifiedCount}`);
+    }
+    lines.push(`🔗 ${boardUrl}`);
+
+    if (messageId !== undefined) {
+      await this.telegram.editMessageText({
+        chatId,
+        messageId,
+        text: lines.join('\n'),
+      });
+    }
+
+    if (!callbackAnswered) {
+      await this.telegram.answerCallbackQuery(callbackQueryId, 'Добавлено в задачу');
+    }
+  }
+
+  /** Прикрепляет внешние HTTP/HTTPS-ссылки из текста черновика к материалу или задаче. */
+  private async attachDraftExternalLinks(
+    projectId: string,
+    target: DraftAttachmentTarget,
+    rawText: string,
+    uploadedById: string,
+  ): Promise<number> {
+    const extractedUrls = extractUrlsFromText(rawText);
+    let attachedLinksCount = 0;
+    for (const link of extractedUrls) {
+      try {
+        await this.attachmentsRepo.create({
+          projectId,
+          inboxItemId: target.kind === 'inbox' ? target.inboxItemId : null,
+          taskId: target.kind === 'task' ? target.taskId : null,
+          provider: StorageProvider.EXTERNAL_LINK,
+          providerFileId: randomUUID(),
+          name: link.name,
+          mimeType: EXTERNAL_LINK_MIME_TYPE,
+          sizeBytes: 0n,
+          webViewLink: link.url,
+          uploadedById,
+        });
+        attachedLinksCount += 1;
+      } catch (error: unknown) {
+        const targetLabel =
+          target.kind === 'inbox' ? `материалу ${target.inboxItemId}` : `задаче ${target.taskId}`;
+        this.logger.warn(
+          `Не удалось прикрепить внешнюю ссылку ${link.url} к ${targetLabel}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          LOG_CONTEXT,
+        );
+      }
+    }
+    return attachedLinksCount;
+  }
+
+  /**
+   * Скачивает прикреплённые файлы из Telegram и загружает их в облачное хранилище проекта
+   * (`Telegram` для материалов, `Задачи/Telegram` для существующей задачи) через `IStorageProvider`.
+   * Ошибка на отдельном файле логируется и не срывает сохранение.
    */
   private async transferDraftFilesToStorage(
     files: readonly ITelegramStoredFileDescriptor[],
@@ -1728,7 +2181,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     studioName: string,
     projectId: string,
     projectTitle: string,
-    inboxItemId: string,
+    target: DraftAttachmentTarget,
     uploadedById: string,
   ): Promise<{ uploadedCount: number; failedCount: number }> {
     if (files.length === 0) {
@@ -1757,7 +2210,8 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         studioName,
         projectId,
         projectTitle,
-        subfolder: TELEGRAM_SUBFOLDER,
+        subfolder: target.kind === 'task' ? TASKS_STORAGE_SUBFOLDER : TELEGRAM_SUBFOLDER,
+        ...(target.kind === 'task' ? { subfolderSegments: [TELEGRAM_SUBFOLDER] } : {}),
         credentials,
       });
       folderId = folder.folderId;
@@ -1781,7 +2235,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
         credentials,
         folderId,
         projectId,
-        inboxItemId,
+        target,
         uploadedById,
         file,
       );
@@ -1801,7 +2255,7 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     credentials: IResolvedStorageProvider['credentials'],
     folderId: string,
     projectId: string,
-    inboxItemId: string,
+    target: DraftAttachmentTarget,
     uploadedById: string,
     file: ITelegramStoredFileDescriptor,
   ): Promise<boolean> {
@@ -1840,8 +2294,8 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
       try {
         await this.attachmentsRepo.create({
           projectId,
-          inboxItemId,
-          taskId: null,
+          inboxItemId: target.kind === 'inbox' ? target.inboxItemId : null,
+          taskId: target.kind === 'task' ? target.taskId : null,
           provider: uploaded.provider,
           providerFileId: uploaded.providerFileId,
           name: fileName,
@@ -1890,6 +2344,48 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     caller: IUserTelegramProfile,
     materialsUrl: string,
   ): Promise<number> {
+    const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
+    const textLines = [
+      `🔔 Новый материал в проекте «${projectTitle}»`,
+      '',
+      `📌 ${draft.title}`,
+      ...(showSummary && draft.summary ? [`📝 ${draft.summary.trim()}`] : []),
+      `👤 Добавил: ${caller.name}`,
+      `🔗 ${materialsUrl}`,
+    ];
+    return this.notifyProjectMembersWithText(projectId, caller, textLines.join('\n'));
+  }
+
+  /** Асинхронно уведомляет участников проекта о дополнении существующей задачи из Telegram. */
+  private async notifyProjectMembersTaskAppend(
+    projectId: string,
+    projectTitle: string,
+    task: IProjectTaskSummary,
+    draft: ITelegramPendingDraftRecord,
+    caller: IUserTelegramProfile,
+    uploadedFilesCount: number,
+    attachedLinksCount: number,
+    boardUrl: string,
+  ): Promise<number> {
+    const textLines = [
+      `📎 Дополнение к задаче «${task.title}»`,
+      '',
+      `📁 Проект: ${projectTitle}`,
+      ...(draft.sender?.trim() ? [`💬 От: ${draft.sender.trim()}`] : []),
+      `👤 Добавил: ${caller.name}`,
+      ...(uploadedFilesCount > 0 ? [`📎 Файлов: ${uploadedFilesCount}`] : []),
+      ...(attachedLinksCount > 0 ? [`🔗 Ссылок: ${attachedLinksCount}`] : []),
+      `🔗 ${boardUrl}`,
+    ];
+    return this.notifyProjectMembersWithText(projectId, caller, textLines.join('\n'));
+  }
+
+  /** Общий лимитированный помощник асинхронной рассылки уведомлений участникам проекта. */
+  private async notifyProjectMembersWithText(
+    projectId: string,
+    caller: IUserTelegramProfile,
+    notificationText: string,
+  ): Promise<number> {
     if (!this.notifyActorLimiter.tryConsume(caller.id)) {
       this.logger.warn(
         `Превышен лимит рассылки Telegram-уведомлений для пользователя ${caller.id}`,
@@ -1908,17 +2404,6 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     if (recipients.length === 0) {
       return 0;
     }
-
-    const showSummary = !isRedundantSummary(draft.summary, draft.title, draft.sender);
-    const textLines = [
-      `🔔 Новый материал в проекте «${projectTitle}»`,
-      '',
-      `📌 ${draft.title}`,
-      ...(showSummary && draft.summary ? [`📝 ${draft.summary.trim()}`] : []),
-      `👤 Добавил: ${caller.name}`,
-      `🔗 ${materialsUrl}`,
-    ];
-    const notificationText = textLines.join('\n');
 
     void this.deliverNotificationsAsync(recipients, notificationText);
 
@@ -2012,6 +2497,12 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
           callback_data: `tg:pick:${draft.id}`,
         },
       ]);
+      rows.push([
+        {
+          text: '📎 В существующую задачу',
+          callback_data: `tg:tpick:${draft.id}`,
+        },
+      ]);
     } else {
       rows.push([
         {
@@ -2073,6 +2564,117 @@ export class TelegramService implements OnModuleInit, OnModuleDestroy {
     ]);
 
     return { inline_keyboard: rows };
+  }
+
+  /** Строит постраничную inline-клавиатуру выбора существующей задачи проекта. */
+  private buildTaskPickerKeyboard(
+    draft: ITelegramPendingDraftRecord,
+    tasks: readonly IProjectTaskSummary[],
+    page: number,
+    totalPages: number,
+  ): ITelegramInlineKeyboardMarkup {
+    const rows: ITelegramInlineButton[][] = tasks.map((task) => [
+      {
+        text: `${STAGE_ICONS[task.stage]} ${truncateLabel(task.title, 38)}`,
+        callback_data: `tg:ts:${draft.id}:${task.id.slice(0, 8)}`,
+      },
+    ]);
+
+    if (totalPages > 1) {
+      const navRow: ITelegramInlineButton[] = [];
+      if (page > 0) {
+        navRow.push({
+          text: '← Пред.',
+          callback_data: `tg:tpage:${draft.id}:${page - 1}`,
+        });
+      }
+      navRow.push({
+        text: `Стр. ${page + 1}/${totalPages}`,
+        callback_data: `tg:noop:${draft.id}`,
+      });
+      if (page < totalPages - 1) {
+        navRow.push({
+          text: 'След. →',
+          callback_data: `tg:tpage:${draft.id}:${page + 1}`,
+        });
+      }
+      rows.push(navRow);
+    }
+
+    rows.push([
+      {
+        text: '📁 Другой проект',
+        callback_data: `tg:pick:${draft.id}`,
+      },
+      {
+        text: '← Назад',
+        callback_data: `tg:back:${draft.id}`,
+      },
+    ]);
+
+    return { inline_keyboard: rows };
+  }
+
+  /** Форматирует экран подтверждения перед дополнением выбранной задачи. */
+  private formatAppendTaskConfirmCard(
+    draft: ITelegramPendingDraftRecord,
+    projectTitle: string,
+    task: IProjectTaskSummary,
+  ): string {
+    const previewBody = extractDraftAppendBody(draft);
+    const extractedUrls = extractUrlsFromText(draft.rawText ?? '');
+
+    const lines = [
+      '📎 Добавить в задачу',
+      '',
+      `📌 ${task.title}`,
+      `🏷 Этап: ${STAGE_ICONS[task.stage]} ${STAGE_LABELS[task.stage]}`,
+      `📁 Проект: ${projectTitle}`,
+    ];
+
+    if (previewBody) {
+      lines.push(`📝 ${truncateLabel(previewBody.replace(/\s+/g, ' ').trim(), 240)}`);
+    }
+    if (draft.files.length > 0) {
+      lines.push(`📎 Файлов: ${draft.files.length}`);
+    }
+    if (extractedUrls.length > 0) {
+      lines.push(`🔗 Ссылок: ${extractedUrls.length}`);
+    }
+
+    return lines.join('\n');
+  }
+
+  /** Строит inline-клавиатуру подтверждения добавления материалов в существующую задачу. */
+  private buildAppendTaskConfirmKeyboard(
+    draft: ITelegramPendingDraftRecord,
+    task: IProjectTaskSummary,
+  ): ITelegramInlineKeyboardMarkup {
+    const taskShort8 = task.id.slice(0, 8);
+    return {
+      inline_keyboard: [
+        [
+          {
+            text: '✅ Добавить в задачу',
+            callback_data: `tg:ta:${draft.id}:${taskShort8}`,
+          },
+          {
+            text: '🔔 Добавить и уведомить',
+            callback_data: `tg:tan:${draft.id}:${taskShort8}`,
+          },
+        ],
+        [
+          {
+            text: '← К списку задач',
+            callback_data: `tg:tpick:${draft.id}`,
+          },
+          {
+            text: '❌ Отмена',
+            callback_data: `tg:cancel:${draft.id}`,
+          },
+        ],
+      ],
+    };
   }
 
   /** Определяет и кэширует username бота из конфигурации или `getMe`. */

@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 
+import { BoardEventBusModule } from '@/infrastructure/realtime/board-event-bus.module';
+
 import { AiModule } from '@/modules/ai/ai.module';
 import { AttachmentsModule } from '@/modules/attachments/attachments.module';
 import { InboxModule } from '@/modules/inbox/inbox.module';
@@ -30,6 +32,7 @@ import { TelegramService } from './telegram.service';
     AiModule,
     InboxModule,
     AttachmentsModule,
+    BoardEventBusModule,
   ],
   controllers: [TelegramController, TelegramWebhookController],
   providers: [TelegramRepository, TelegramService, ThrottlerGuard],
